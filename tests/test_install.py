@@ -357,6 +357,105 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(any(a['path'] == str(destination) and 'journal' in a.get('reason', '').lower() for a in result['actions']))
                 self.assertEqual((destination.read_bytes(), backup.read_bytes(), marker.read_bytes()), (b'existing', b'backup', journal))
 
+    def test_missing_alternate_does_not_probe_inaccessible_recorded_shim(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        protected = self.home / 'protected/rtb-ui-update'
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        original = Path.lstat
+        def probe(path, *args, **kwargs):
+            if path == protected:
+                raise PermissionError('recorded shim inaccessible')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, 'lstat', probe):
+            code, result = self.run_cli('install', '--bin-dir', str(self.home / 'alternate'))
+        self.assertEqual(code, 0, result)
+        self.assertTrue((self.home / 'alternate/rtb-ui-update').is_file())
+        self.assertEqual((marker.read_bytes(), backup.read_bytes()), (before, b'backup'))
+        self.assertIn('recovery journal', result['message'].lower())
+
+    def test_dangling_recorded_link_does_not_block_unrelated_existing_launcher(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        protected = self.home / 'protected'
+        try:
+            protected.symlink_to(self.home / 'missing-target')
+        except OSError:
+            self.skipTest('file symlinks unavailable')
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        destination = self.home / 'alternate/rtb-ui-update'
+        destination.parent.mkdir()
+        destination.write_bytes(b'foreign')
+        code, result = self.run_cli('install', '--bin-dir', str(destination.parent), '--force')
+        self.assertEqual(code, 0, result)
+        self.assertNotEqual(destination.read_bytes(), b'foreign')
+        self.assertEqual(next((self.home / 'state/backups/shims').glob('*/rtb-ui-update')).read_bytes(), b'foreign')
+        self.assertTrue(protected.is_symlink())
+        self.assertEqual((marker.read_bytes(), backup.read_bytes()), (before, b'backup'))
+
+    def test_pending_dangling_link_protects_missing_target(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        destination = self.home / 'alternate/rtb-ui-update'
+        destination.parent.mkdir()
+        protected = self.home / 'protected'
+        try:
+            protected.symlink_to(destination)
+        except OSError:
+            self.skipTest('file symlinks unavailable')
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        for args in ((), ('--force',)):
+            with self.subTest(args=args):
+                code, result = self.run_cli('install', '--bin-dir', str(destination.parent), *args)
+                self.assertEqual(code, 1, result)
+                self.assertTrue(any(a['path'] == str(destination) and 'journal' in a.get('reason', '').lower() for a in result['actions']))
+                self.assertFalse(destination.exists())
+                self.assertTrue(protected.is_symlink())
+                self.assertEqual((backup.read_bytes(), marker.read_bytes()), (b'backup', before))
+
+    def test_pending_journal_blocks_hardlink_alias(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        protected = self.home / 'protected'
+        protected.write_bytes(b'protected')
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        destination = self.home / 'alternate/rtb-ui-update'
+        destination.parent.mkdir()
+        os.link(protected, destination)
+        code, result = self.run_cli('install', '--bin-dir', str(destination.parent), '--force')
+        self.assertEqual(code, 1, result)
+        self.assertTrue(any(a['path'] == str(destination) and 'journal' in a.get('reason', '').lower() for a in result['actions']))
+        self.assertEqual((destination.read_bytes(), protected.read_bytes(), backup.read_bytes(), marker.read_bytes()), (b'protected', b'protected', b'backup', before))
+
+    def test_write_error_after_recovery_guard_reports_filesystem_error(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        protected = self.home / 'protected'
+        protected.write_bytes(b'protected')
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        destination = self.home / 'alternate/rtb-ui-update'
+        with mock.patch('rtb_ui.install.os.replace', side_effect=OSError('injected write failure')):
+            code, result = self.run_cli('install', '--bin-dir', str(destination.parent))
+        self.assertEqual(code, 1)
+        self.assertTrue(any(a['path'] == str(destination) and a.get('reason') == 'injected write failure' for a in result['actions']))
+        self.assertFalse(destination.exists())
+        self.assertEqual((protected.read_bytes(), backup.read_bytes(), marker.read_bytes()), (b'protected', b'backup', before))
+
     def test_default_refresh_callable(self):
         from rtb_ui import install
         with mock.patch.object(install.shutil, 'which', return_value='gentle-ai'), mock.patch.object(install.subprocess, 'run') as run:

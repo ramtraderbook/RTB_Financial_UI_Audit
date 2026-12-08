@@ -92,6 +92,41 @@ def pending_shim(home):
         return None, f'Unparseable or unreadable shim recovery journal: {marker}; inspect it before changing launchers.'
 
 
+def shim_recovery_protected(path, pending_path, bindir, home, uninstall, explicit_bin_dir):
+    """Fail closed on uncertain identity without probing an unrelated missing shim."""
+    try:
+        if pending_path is None and (uninstall or not explicit_bin_dir or same_real_path(bindir, home / 'bin')):
+            return True
+        if pending_path is not None and os.path.normcase(path.name) == os.path.normcase(pending_path.name) and same_real_path(path.parent, pending_path.parent):
+            return True
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if pending_path is not None:
+                try:
+                    target = os.readlink(pending_path)
+                    if os.name == 'nt' and target.startswith('\\\\?\\'):
+                        target = ('\\\\' + target[8:]) if target[4:8].upper() == 'UNC\\' else target[4:]
+                    return same_real_path(path, pending_path.parent / target)
+                except OSError:
+                    pass  # An unrelated missing destination needs no target stat.
+            return False
+        if pending_path is None:
+            return True
+        try:
+            pending_path.lstat()
+        except FileNotFoundError:
+            return False
+        if same_real_path(path, pending_path):
+            return True
+        try:
+            return os.path.samefile(path, pending_path)
+        except FileNotFoundError:
+            return False  # A dangling symlink cannot share an existing file.
+    except OSError:
+        return True
+
+
 def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, bin_dir=None, *, manifest_path=MANIFEST, run_fn=None):
     home = user_home()
     canonical = Path(__file__).resolve().parents[2]
@@ -136,28 +171,14 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():
-        if pending_message:
-            try:
-                protected = pending_path is None and (uninstall or not bin_dir or same_real_path(bindir, home / 'bin'))
-                present = []
-                if not protected:
-                    for probe in (path, pending_path):
-                        try:
-                            if probe is not None: probe.lstat()
-                            present.append(probe is not None)
-                        except FileNotFoundError:
-                            present.append(False)
-                    protected = present[0] if pending_path is None else same_real_path(pending_path, path) or (all(present) and os.path.samefile(pending_path, path))
-            except OSError:
-                protected = True
-            if protected:
-                actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message}); failed = True
-                continue
+        if pending_message and shim_recovery_protected(path, pending_path, bindir, home, uninstall, bool(bin_dir)):
+            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message}); failed = True
+            continue
         try:
             link = path.is_symlink() or is_junction(path)
             exists = link or path.exists()
         except OSError as exc:
-            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message or str(exc)}); failed = True
+            actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
             continue
         try:
             info = path.lstat() if exists and not link else None
@@ -200,7 +221,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     if temp_path is not None and temp_path.exists():
                         temp_path.unlink()
         except OSError as exc:
-            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message or str(exc)}); failed = True
+            actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
     on_path = any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(bindir)) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
     warning = '' if on_path or uninstall else f'{bindir} is not on PATH.'
     refresh = 'not run'
