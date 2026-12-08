@@ -2,6 +2,105 @@ from helpers import *
 
 
 class MissingInstallTests(unittest.TestCase):
+    def test_rejected_install_does_not_hash_without_wildcard_candidates(self):
+        from rtb_ui import update
+        primary = self.home / '.agents/skills/visualization'
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        def runner(command):
+            primary.mkdir(parents=True)
+            (primary / 'SKILL.md').write_text('rejected', encoding='utf-8')
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(update, 'full_tree_hash', side_effect=RecursionError('deep tree')):
+            code, result = self.execute_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d['status'] for d in result['deps'] if d['name'] == 'visualization'), 'failed')
+        self.assertFalse(primary.exists())
+        self.assertEqual(lock.read_bytes(), before)
+
+    def test_rejected_install_preserves_wildcard_when_hash_recurses(self):
+        from rtb_ui import update
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['candidate_locations'].append('~/wild/*/{name}')
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        primary = self.home / '.agents/skills/visualization'
+        independent = self.home / 'wild/independent/visualization'
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        def runner(command):
+            for path in (primary, independent):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('same', encoding='utf-8')
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(update, 'full_tree_hash', side_effect=RecursionError('deep tree')):
+            code, result = self.execute_update()
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual((code, item['status']), (1, 'failed'))
+        self.assertEqual(item['preserved_wildcard_matches'], [str(independent)])
+        self.assertTrue(independent.exists())
+        self.assertFalse(primary.exists())
+        self.assertEqual(lock.read_bytes(), before)
+
+    @unittest.skipIf(os.name == 'nt', 'executable mode is not reliable on Windows')
+    def test_rejected_install_preserves_wildcard_with_different_executable_bit(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['candidate_locations'].append('~/wild/*/{name}')
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        primary = self.home / '.agents/skills/visualization'
+        independent = self.home / 'wild/independent/visualization'
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        def runner(command):
+            for path in (primary, independent):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('same', encoding='utf-8')
+                (path / 'launcher').write_text('same', encoding='utf-8')
+            (primary / 'launcher').chmod(0o644)
+            (independent / 'launcher').chmod(0o755)
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual((code, item['status']), (1, 'failed'))
+        self.assertEqual(item['preserved_wildcard_matches'], [str(independent)])
+        self.assertEqual((independent / 'launcher').read_text(encoding='utf-8'), 'same')
+        self.assertFalse(primary.exists())
+        self.assertEqual(lock.read_bytes(), before)
+
+    def test_rejected_install_preserves_wildcard_with_mocked_executable_bit(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['candidate_locations'].append('~/wild/*/{name}')
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        primary = self.home / '.agents/skills/visualization'
+        independent = self.home / 'wild/independent/visualization'
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        original_lstat = Path.lstat
+        def lstat(path):
+            info = original_lstat(path)
+            if path == independent / 'launcher':
+                return mock.Mock(st_mode=info.st_mode ^ 0o111, st_size=info.st_size,
+                                 st_file_attributes=getattr(info, 'st_file_attributes', 0) or 0)
+            return info
+        def runner(command):
+            for path in (primary, independent):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('same', encoding='utf-8')
+                (path / 'launcher').write_text('same', encoding='utf-8')
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(Path, 'lstat', lstat):
+            code, result = self.execute_update()
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual((code, item['status']), (1, 'failed'))
+        self.assertEqual(item['preserved_wildcard_matches'], [str(independent)])
+        self.assertEqual((independent / 'launcher').read_text(encoding='utf-8'), 'same')
+        self.assertFalse(primary.exists())
+        self.assertEqual(lock.read_bytes(), before)
+
     def test_install_accepts_git_slash_and_case_insensitive_host(self):
         manifest = module.read_json(module.MANIFEST, {})
         next(d for d in manifest['dependencies'] if d['name'] == 'visualization')['upstream_repo'] = 'https://GITHUB.COM/atlassian-labs/data-visualization-skill.git/'

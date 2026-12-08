@@ -196,6 +196,41 @@ class InstallTests(unittest.TestCase):
             (self.home / 'bin/rtb-ui-update.cmd').write_bytes(
                 f'@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "{target}" %*\r\n'.encode())
 
+    def test_interrupted_shim_recovery_is_diagnosed_and_restored(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(b'#!/bin/bash\nexec')
+        backup = self.home / 'state/backups/shims/fixture/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        marker = self.home / 'state/shim-recovery.json'
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}), encoding='utf-8')
+        self.prepare_cmd_shim()
+        code, result = self.run_cli('doctor', '--dry-run')
+        self.assertEqual(code, 1)
+        self.assertTrue(any('shim' in issue.lower() and 'recovery' in issue.lower() for issue in result['diagnostics']))
+        self.assertEqual(shim.read_bytes(), b'#!/bin/bash\nexec')
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertFalse(marker.exists())
+        self.assertTrue(any(a['path'] == str(shim) and a['status'] == 'restored' for a in result['actions']))
+
+    def test_owned_shim_replace_permission_fallback(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        self.prepare_cmd_shim()
+        with mock.patch.object(install.os, 'replace', side_effect=PermissionError('replace denied')):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), install.shell_shim(SCRIPT.parent / 'rtb-ui-update.sh').encode())
+        self.assertEqual(next((self.home / 'state/backups/shims').glob('*/rtb-ui-update')).read_bytes(), original)
+        self.assertEqual({p.name for p in shim.parent.iterdir()}, {'rtb-ui-update', *(['rtb-ui-update.cmd'] if os.name == 'nt' else [])})
+
     def test_owned_shim_permission_fallback(self):
         from rtb_ui import install
         shim = self.home / 'bin/rtb-ui-update'

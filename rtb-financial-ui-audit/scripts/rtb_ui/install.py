@@ -1,5 +1,6 @@
 """Install and uninstall discovery links and command shims."""
 import datetime
+import json
 import os
 from pathlib import Path
 import shlex
@@ -89,13 +90,28 @@ def write_fd(fd, data):
     os.fsync(fd)
 
 
+def verified_shim_fd(path, info):
+    fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+    current = os.fstat(fd)
+    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        os.close(fd)
+        raise OSError('shim identity or link count changed')
+    return fd
+
+
 def refresh_owned_shim(path, content, existing, info, home):
     backup = backup_shim(path, existing, home)
-    fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+    marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
+    fd = verified_shim_fd(path, info)
     try:
-        current = os.fstat(fd)
-        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-            raise OSError('shim identity or link count changed')
+        with marker.open('x', encoding='utf-8') as journal:
+            json.dump({'shim': str(path), 'backup': str(backup)}, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
         try:
             write_fd(fd, content)
             if path.suffix != '.cmd':
@@ -108,7 +124,9 @@ def refresh_owned_shim(path, content, existing, info, home):
                 write_fd(fd, existing)
             except OSError as restore_exc:
                 raise OSError(f'{exc}; shim restoration failed: {restore_exc}; backup: {backup}') from exc
+            marker.unlink()
             raise
+        marker.unlink()
     finally:
         os.close(fd)
     return backup
@@ -131,6 +149,36 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         shims[bindir / 'rtb-ui-update.cmd'] = ('@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "' + str(canonical / 'scripts/rtb-ui-update.cmd') + '" %*\r\n').encode('utf-8')
     actions = []
     failed = False
+    marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
+    restored = None
+    if not uninstall and marker.exists():
+        try:
+            journal = json.loads(marker.read_text(encoding='utf-8'))
+            path = Path(journal['shim'])
+            backup = Path(journal['backup'])
+            if path not in shims or backup.name != path.name or not backup.resolve().is_relative_to((marker.parent / 'backups/shims').resolve()):
+                raise ValueError('invalid shim recovery paths')
+            target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
+            data = backup.read_bytes()
+            if not shim_owned(data, target):
+                raise ValueError('invalid shim recovery backup')
+            info = path.lstat()
+            current = path.read_bytes()
+            if dry_run:
+                actions.append({'path': str(path), 'status': 'planned', 'reason': 'pending shim recovery'})
+                restored = path
+            else:
+                if not shim_owned(current, target):
+                    fd = verified_shim_fd(path, info)
+                    try:
+                        write_fd(fd, data)
+                    finally:
+                        os.close(fd)
+                    actions.append({'path': str(path), 'status': 'restored', 'backup': str(backup)})
+                    restored = path
+                marker.unlink()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return 1, {'actions': [{'path': str(marker), 'status': 'failed', 'reason': str(exc)}], 'warning': '', 'registry_refresh': 'not run', 'message': 'Shim recovery failed.'}
     for path in links:
         link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
@@ -156,6 +204,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():
+        if path == restored:
+            continue
         link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
         try:
@@ -194,7 +244,14 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                             temp.write(content)
                         if path.suffix != '.cmd':
                             temp_path.chmod(0o755)
-                        os.replace(temp_path, path)
+                        try:
+                            os.replace(temp_path, path)
+                        except PermissionError:
+                            if not (exists and ours):
+                                raise
+                            temp_path.unlink()
+                            temp_path = None
+                            actions[-1]['backup'] = str(refresh_owned_shim(path, content, existing, info, home))
                 finally:
                     if temp_path is not None and temp_path.exists():
                         temp_path.unlink()

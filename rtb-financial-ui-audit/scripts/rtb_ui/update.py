@@ -37,7 +37,7 @@ def full_tree_hash(root):
                 child_relative = (relative + b'/' if relative else b'') + os.fsencode(name)
                 visit(path / name, child_relative)
         elif stat.S_ISREG(info.st_mode):
-            digest.update(b'F' + len(relative).to_bytes(8, 'big') + relative)
+            digest.update(b'F' + len(relative).to_bytes(8, 'big') + relative + (info.st_mode & 0o111).to_bytes(2, 'big'))
             with path.open('rb') as stream:
                 while True:
                     chunk = stream.read(65536)
@@ -161,18 +161,21 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
                     quarantine = state_dir / 'backups' / 'rejected-installs' / stamp
                     primary = home / '.agents' / 'skills' / name
+                    new_candidates = [path for path in sorted(candidates - existed, key=str) if os.path.lexists(path)]
+                    wildcard_candidates = {path for path in new_candidates if path != primary and path not in explicit
+                                           and any(glob.has_magic(pattern) and fnmatch.fnmatch(str(path), pattern) for pattern in patterns)}
                     try:
-                        primary_hash = full_tree_hash(primary) if primary not in existed else None
-                    except (OSError, ValueError):
+                        primary_hash = full_tree_hash(primary) if wildcard_candidates and primary not in existed else None
+                    except (OSError, ValueError, RecursionError):
                         primary_hash = None
                     preserved = []
-                    for index, path in enumerate(sorted(candidates - existed, key=str)):
+                    for index, path in enumerate(new_candidates):
                         if os.path.lexists(path):
-                            wildcard = path != primary and path not in explicit and any(glob.has_magic(pattern) and fnmatch.fnmatch(str(path), pattern) for pattern in patterns)
+                            wildcard = path in wildcard_candidates
                             if wildcard:
                                 try:
                                     matches = primary_hash is not None and full_tree_hash(path) == primary_hash
-                                except (OSError, ValueError):
+                                except (OSError, ValueError, RecursionError):
                                     matches = False
                                 if not matches:
                                     preserved.append(str(path))
