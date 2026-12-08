@@ -8,6 +8,17 @@ import re
 import shutil
 
 
+def normalize_source(source, *, require_url=False):
+    if not isinstance(source, str):
+        return None
+    source = source.rstrip('/')
+    if source.lower().endswith('.git'):
+        source = source[:-4]
+    pattern = r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)' if require_url else r'(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)'
+    match = re.fullmatch(pattern, source, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
     home = api['user_home']()
     state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
@@ -34,10 +45,11 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                 continue
             if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
                 continue
-            expected_source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
+            expected_source = normalize_source(dep.get('upstream_repo'), require_url=True)
             def approved_lock(entries):
                 entry = entries.get(name)
-                return isinstance(entry, dict) and isinstance(entry.get('source'), str) and entry['source'].lower() == expected_source.lower()
+                actual = normalize_source(entry.get('source')) if isinstance(entry, dict) else None
+                return bool(expected_source and actual and actual.lower() == expected_source.lower())
             item = {'name': name}
             results.append(item)
             valid_location = any(not loc['issues'] for loc in info['locations'])
@@ -55,14 +67,12 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     item.update(status='needs_authorization', reason=f'invalid existing copy at {existing[0]}')
                     continue
             if not info['locations'] and dep.get('required'):
-                source = dep.get('upstream_repo', '')
-                match = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', source)
                 skill_id = dep.get('skill_id', '')
                 agents = [agent for agent in ('codex', 'claude-code') if agent in dep.get('agents', [])]
-                if not match or not re.fullmatch(r'[A-Za-z0-9_-]+', skill_id) or not agents or any(v['broken_links'] for v in info['agents'].values()):
+                if not expected_source or not re.fullmatch(r'[A-Za-z0-9_-]+', skill_id) or not agents or any(v['broken_links'] for v in info['agents'].values()):
                     item.update(status='needs_authorization', reason='unverified source, skill id, agents or conflicting discovery link')
                     continue
-                command = ['npx', 'skills@latest', 'add', match.group(1), '--skill', skill_id, '-g']
+                command = ['npx', 'skills@latest', 'add', expected_source, '--skill', skill_id, '-g']
                 for agent in agents:
                     command.extend(['-a', agent])
                 command.append('-y')
@@ -179,8 +189,11 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     baselines = state.setdefault('baselines', {})
             if copy_problems or not valid:
                 api['restore_backup'](backup, target)
-                original_lock_path.parent.mkdir(parents=True, exist_ok=True)
-                original_lock_path.write_bytes(original_lock)
+                try:
+                    original_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    original_lock_path.write_bytes(original_lock)
+                except OSError as exc:
+                    item.update(lock_recovery='restore_failed', lock_restore_error=str(exc))
                 reason = 'manager reported warnings' if warnings else '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
                 item.update(status='needs_authorization' if warnings else 'failed', reason=reason, backup=str(backup))
                 if warnings:

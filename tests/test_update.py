@@ -2,6 +2,42 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_manifest_source_forms_allow_updates(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        path = self.home / 'manifest.json'
+        dep = next(d for d in manifest['dependencies'] if d['name'] == 'design-review')
+        checked = {'deps': [{'name': 'design-review', 'update_status': 'update_available'}], 'offline': False}
+        for source in ('https://github.com/nexu-io/open-design', 'https://github.com/nexu-io/open-design.git', 'https://GITHUB.COM/nexu-io/open-design.git/'):
+            with self.subTest(source=source):
+                dep['upstream_repo'] = source
+                path.write_text(json.dumps(manifest), encoding='utf-8')
+                with mock.patch.object(module, 'MANIFEST', path), mock.patch.object(module, 'check_updates', return_value=checked), mock.patch.object(module, 'run_command', return_value=0) as run, mock.patch.object(module.shutil, 'which', return_value=None):
+                    code, result = self.run_update()
+                self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'design-review')), (0, 'updated'))
+                run.assert_called_once()
+                self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
+    def test_lock_restore_permission_error_is_reported_as_json(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        state = self.home / 'state/state.json'
+        baseline = json.loads(state.read_bytes())['baselines']['design-review']
+        real_write = Path.write_bytes
+        def write(path, data):
+            if path == lock:
+                raise PermissionError('lock is read-only')
+            return real_write(path, data)
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(Path, 'write_bytes', write):
+            code, result = self.run_update()
+        item = next(d for d in result['deps'] if d['name'] == 'design-review')
+        self.assertEqual((code, item['status']), (1, 'failed'))
+        self.assertEqual(item['lock_recovery'], 'restore_failed')
+        self.assertIn('lock is read-only', item['lock_restore_error'])
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(json.loads(state.read_bytes())['baselines']['design-review'], baseline)
+
     def test_rejects_changed_or_missing_manager_source_and_state_failure(self):
         lock = self.home / '.agents/.skill-lock.json'
         state = self.home / 'state/state.json'

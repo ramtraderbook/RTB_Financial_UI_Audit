@@ -2,6 +2,26 @@ from helpers import *
 
 
 class MissingInstallTests(unittest.TestCase):
+    def test_install_accepts_git_slash_and_case_insensitive_host(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        next(d for d in manifest['dependencies'] if d['name'] == 'visualization')['upstream_repo'] = 'https://GITHUB.COM/atlassian-labs/data-visualization-skill.git/'
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        def runner(command):
+            for path in (self.home / '.agents/skills/visualization', self.home / '.claude/skills/visualization'):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            data = json.loads(lock.read_text(encoding='utf-8'))
+            data['skills']['visualization']['source'] = 'atlassian-labs/data-visualization-skill'
+            lock.write_text(json.dumps(data), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=runner) as run, mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.execute_update()
+        self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (0, 'installed'))
+        self.assertEqual(run.call_args.args[0][3], 'atlassian-labs/data-visualization-skill')
+        state = json.loads((self.home / 'state/state.json').read_bytes())
+        self.assertEqual(state['baselines']['visualization'], module.content_hash(self.home / '.agents/skills/visualization'))
+
     def test_install_rejects_wrong_lock_source(self):
         lock = self.home / '.agents/.skill-lock.json'
         before = lock.read_bytes()
