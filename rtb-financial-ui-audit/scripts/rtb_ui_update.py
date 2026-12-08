@@ -564,6 +564,18 @@ def maintenance_lock(state_dir):
                 pass
 
 
+def redact_lock_entry(value, key=''):
+    if isinstance(value, dict):
+        return {k: redact_lock_entry(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_lock_entry(v) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
+        if key not in ('commit', 'skillFolderHash'):
+            value = SECRET_PATTERN.sub('[REDACTED]', value)
+    return value
+
+
 def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, save_lock=True):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     backup = state_dir / 'backups' / name / stamp
@@ -578,17 +590,7 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
             index = len(copies)
             shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
             copies.append(str(path))
-    def redact(value, key=''):
-        if isinstance(value, dict):
-            return {k: redact(v, k) for k, v in value.items()}
-        if isinstance(value, list):
-            return [redact(v) for v in value]
-        if isinstance(value, str):
-            value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
-            if key not in ('commit', 'skillFolderHash'):
-                value = SECRET_PATTERN.sub('[REDACTED]', value)
-        return value
-    (backup / 'lock-entry.json').write_text(json.dumps(redact(lock_entry), indent=2) + '\n', encoding='utf-8')
+    (backup / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(lock_entry), indent=2) + '\n', encoding='utf-8')
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
              if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
@@ -640,9 +642,15 @@ def restore_backup(backup, target):
     restore_skill(backup / 'skill', target)
     for index, path in enumerate(metadata.get('copies', [])):
         restore_skill(backup / 'copies' / str(index), Path(path))
-    for link in metadata.get('links', []):
+    for index, link in enumerate(metadata.get('links', [])):
         path = Path(link['path'])
-        if not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path):
+        is_link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
+        if path.is_dir() and not is_link:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+            quarantine = backup.parents[2] / 'backups' / 'replaced-links' / stamp
+            quarantine.mkdir(parents=True)
+            shutil.move(str(path), str(quarantine / str(index)))
+        if not path.exists() and not is_link:
             create_discovery_link(path, Path(link['target']))
 
 
@@ -775,7 +783,9 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                         manager_lock.write_bytes(original_lock)
                     elif os.path.lexists(manager_lock):
                         quarantine.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(manager_lock), str(quarantine / 'manager-lock.json'))
+                        rejected_entry = read_lock(home).get(name, {})
+                        (quarantine / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(rejected_entry), indent=2) + '\n', encoding='utf-8')
+                        manager_lock.unlink()
                     item.update(status='needs_authorization' if warnings else 'failed', reason='manager reported warnings' if warnings else 'installation or validation failed')
                     if warnings:
                         item.update(warning_lines=warnings, warning_markers=warning_markers)
@@ -1005,6 +1015,14 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     allowed = any(root.is_relative_to(home.resolve()) and target.resolve().is_relative_to(root) and target.resolve() != root for root in roots)
     if not target.is_absolute() or not allowed or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
+    copies = metadata.get('copies', [])
+    if not isinstance(copies, list) or any(
+            not isinstance(value, str) or not Path(value).is_absolute()
+            or Path(value).name != name or Path(value).parent.resolve() not in roots
+            or Path(value).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(value)
+            or not (chosen / 'copies' / str(index)).is_dir()
+            for index, value in enumerate(copies)):
+        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
     if dry_run:
         return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}
     lock_path = maintenance_lock(state_dir)
@@ -1016,11 +1034,13 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
             return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
         current_lock = read_lock(home)
         if target.is_dir():
-            backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}))
+            backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}), all_copies=True)
         else:
             backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         try:
             restore_skill(chosen / 'skill', target)
+            for index, value in enumerate(copies):
+                restore_skill(chosen / 'copies' / str(index), Path(value))
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
         except (OSError, ValueError):
@@ -1035,8 +1055,13 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         write_state(state_dir, state)
         lock_file = home / '.agents/.skill-lock.json'
         lock_data = read_json(lock_file, {})
-        if name in lock_data.get('skills', {}) and metadata.get('skillFolderHash'):
-            lock_data['skills'][name]['skillFolderHash'] = metadata['skillFolderHash']
+        saved_entry = read_json(chosen / 'lock-entry.json', {})
+        if isinstance(saved_entry, dict) and saved_entry:
+            current_entry = lock_data.setdefault('skills', {}).setdefault(name, {})
+            for key, value in saved_entry.items():
+                if '[REDACTED]' not in json.dumps(value):
+                    current_entry[key] = value
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
             lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
         append_log(state_dir, name, 'restored', stamp)
         return 0, {'message': 'Backup restored.', 'status': 'restored', 'name': name, 'timestamp': chosen.name, 'backup': str(backup)}

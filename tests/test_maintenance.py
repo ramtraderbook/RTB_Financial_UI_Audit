@@ -469,6 +469,28 @@ class UpdateTests(unittest.TestCase):
         entry = json.loads((backup / 'lock-entry.json').read_text(encoding='utf-8'))
         self.assertTrue(entry['sourceUrl'].startswith('https://[REDACTED]@github.'))
 
+    def test_replaced_discovery_link_is_quarantined_and_restored(self):
+        link = self.home / '.claude/skills/design-review'
+        link.parent.mkdir(parents=True)
+        try:
+            link.symlink_to(self.skill, target_is_directory=True)
+        except OSError:
+            self.skipTest('directory symlinks unavailable')
+        def runner(command):
+            link.unlink()
+            link.mkdir()
+            (link / 'preserve.txt').write_text('replacement', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), self.skill.resolve())
+        preserved = list((self.home / 'state/backups/replaced-links').rglob('preserve.txt'))
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_text(encoding='utf-8'), 'replacement')
+
     def test_divergence_restores_canonical_and_manager_lock(self):
         copy = self.home / '.claude/skills/design-review'
         copy.mkdir(parents=True)
@@ -504,6 +526,37 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue())['status'], 'failed')
         self.assertFalse(outside.exists())
+
+    def test_rollback_restores_copies_and_redacted_lock_entry(self):
+        copy = self.home / '.claude/skills/design-review'
+        copy.mkdir(parents=True)
+        (copy / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        entry = data['skills']['design-review']
+        entry.update(sourceUrl='https://user:token@github.com/owner/repo', commit='oldcommit', updatedAt='oldtime')
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        def runner(command):
+            for path in (self.skill, copy):
+                (path / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+            data = json.loads(lock.read_text(encoding='utf-8'))
+            data['skills']['design-review'].update(sourceUrl='https://current.example/repo', commit='newcommit', skillFolderHash='new', updatedAt='newtime')
+            lock.write_text(json.dumps(data), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (0, '', 'restored'))
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual((copy / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        entry = json.loads(lock.read_text(encoding='utf-8'))['skills']['design-review']
+        self.assertEqual((entry['sourceUrl'], entry['commit'], entry['skillFolderHash'], entry['updatedAt']), ('https://current.example/repo', 'oldcommit', 'old', 'oldtime'))
+        state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['baselines']['design-review'], module.content_hash(self.skill))
+        self.assertEqual(state['tracked_baselines']['design-review'], module.content_hash(self.skill))
 
     def test_rollback_restores_missing_folder(self):
         with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
@@ -815,6 +868,22 @@ class MissingInstallTests(unittest.TestCase):
                 self.assertFalse(copy.exists())
                 self.assertEqual(lock.read_bytes(), before)
                 self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
+
+    def test_rejected_new_manager_lock_does_not_store_credentials(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.unlink()
+        def runner(command):
+            lock.write_text(json.dumps({'skills': {'visualization': {'sourceUrl': 'https://user:token@github.com/owner/repo'}}}), encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['status'], 'failed')
+        self.assertFalse(lock.exists())
+        files = [p for p in (self.home / 'state/backups/rejected-installs').rglob('*') if p.is_file()]
+        self.assertTrue(files)
+        for path in files:
+            self.assertNotIn(b'user:token', path.read_bytes())
 
     def test_invalid_existing_copy_is_not_overwritten(self):
         target = self.home / '.claude/skills/visualization'
