@@ -223,6 +223,24 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return code, json.loads(out.getvalue())
 
+    def test_refused_global_update_preserves_baseline_bytes(self):
+        path = self.home / 'state/state.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['tracked_baselines']['design-review'] = 'stale'
+        path.write_text(json.dumps(data), encoding='utf-8')
+        before = path.read_bytes()
+        (self.home / '.agents/skills/visualization/SKILL.md').write_text('Locally customized\n', encoding='utf-8')
+        with mock.patch.object(module, 'run_command') as run, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(['update-all']), 1)
+        run.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_global_dry_run_does_not_invoke_manager(self):
+        with mock.patch.object(module, 'manager_check') as check, mock.patch.object(module, 'run_command') as run, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(['update-all', '--dry-run']), 0)
+        check.assert_not_called()
+        run.assert_not_called()
+
     def test_update_refreshes_both_baselines_before_global_dry_run(self):
         def runner(command):
             (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')

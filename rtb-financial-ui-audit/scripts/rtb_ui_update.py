@@ -894,7 +894,7 @@ def update_all(dry_run=False, offline=False, force=False):
     try:
         manifest = read_json(MANIFEST, {})
         lock = read_lock(home)
-        manager_result = manager_check()
+        manager_result = None if dry_run else manager_check()
         checked_sources, updates = (parse_manager_check(manager_result.stdout)
                                     if manager_result is not None and manager_result.returncode in (0, 1)
                                     else (set(), set()))
@@ -926,8 +926,6 @@ def update_all(dry_run=False, offline=False, force=False):
                     and name in tracked_baselines and tracked_baselines[name] != selected['hash']
                     and all(loc['hash'] == selected['hash'] for loc in locations)):
                 record_baseline(state, name, selected['hash'])
-                if not dry_run:
-                    write_state(state_dir, state)
             if not selected['hash'] or (name in tracked_baselines and any(loc['hash'] != tracked_baselines[name] for loc in locations) and not force):
                 unsafe.append(name)
             targets.append((dep, info, entry))
