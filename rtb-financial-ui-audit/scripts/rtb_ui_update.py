@@ -401,12 +401,31 @@ def check_updates(dry_run=False, offline=False, max_age=None):
     return result
 
 
+class CommandResult(int):
+    def __new__(cls, code, lines, markers):
+        value = super().__new__(cls, code)
+        value.warning_lines = lines
+        value.warning_markers = markers
+        return value
+
+
 def run_command(command):
-    """Injectable CLI runner; never print captured CLI output or environment."""
+    """Capture manager warnings without exposing unredacted output."""
     executable = shutil.which(command[0])
     if not executable:
         raise FileNotFoundError(command[0])
-    return subprocess.run([executable, *command[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+    if command[0] != 'npx' or command[1:3] != ['skills@latest', 'update']:
+        return subprocess.run([executable, *command[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+    result = subprocess.run([executable, *command[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', check=False)
+    marker = re.compile(r'warning|flagged|risk|audit|malicious|unsafe', re.I)
+    secret = re.compile(r'(?i)bearer\s+\S+|(?:key|token|password)\s*=\s*\S+|(?:ghp_|gho_|github_pat_|sk-)[A-Za-z0-9_\-]+|[A-Za-z0-9_+/=-]{20,}')
+    lines, markers = [], set()
+    for line in (result.stdout + '\n' + result.stderr).splitlines():
+        matches = marker.findall(line)
+        if matches:
+            markers.update(m.lower() for m in matches)
+            lines.append(secret.sub('[REDACTED]', line)[:200])
+    return CommandResult(result.returncode, lines, sorted(markers))
 
 
 def process_alive(pid):
@@ -639,17 +658,22 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
             original_lock_path = home / '.agents/.skill-lock.json'
             original_lock = original_lock_path.read_bytes()
+            warnings = []; warning_markers = []
             try:
                 code = run_command(command)
-                valid = code == 0 and not frontmatter(target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+                warnings = getattr(code, 'warning_lines', [])
+                warning_markers = getattr(code, 'warning_markers', [])
+                valid = code == 0 and not warnings and not frontmatter(target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
                 copy_problems = divergent_copies(info, target) if valid else []
             except Exception:
                 valid = False
                 copy_problems = []
             if copy_problems or not valid:
                 restore_backup(backup, target)
-                reason = '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
-                item.update(status='failed', reason=reason, backup=str(backup))
+                reason = 'manager reported warnings' if warnings else '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
+                item.update(status='needs_authorization' if warnings else 'failed', reason=reason, backup=str(backup))
+                if warnings:
+                    item.update(warning_lines=warnings, warning_markers=warning_markers)
                 failed = True
             else:
                 baselines[name] = content_hash(target)
@@ -728,8 +752,12 @@ def update_all(dry_run=False, offline=False):
             expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
             backup, stamp = backup_skill(state_dir, dep['name'], target, info, entry)
             backups.append((dep, target, expected, backup, stamp, info))
+        warnings = []; warning_markers = []
         try:
-            valid = run_command(command) == 0
+            code = run_command(command)
+            warnings = getattr(code, 'warning_lines', [])
+            warning_markers = getattr(code, 'warning_markers', [])
+            valid = code == 0 and not warnings
             for dep, target, expected, _, _, _ in backups:
                 valid = valid and not frontmatter(target, dep['name'], dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
             copy_problems = [f"{dep['name']}: {problem}" for dep, target, _, _, _, info in backups for problem in divergent_copies(info, target)] if valid else []
@@ -742,7 +770,10 @@ def update_all(dry_run=False, offline=False):
                 append_log(state_dir, dep['name'], 'update_all_failed', stamp)
             if original_lock is not None:
                 original_lock_path.write_bytes(original_lock)
-            result.update(status='failed', message='Global update failed; managed backups restored.')
+            if warnings:
+                result.update(status='needs_authorization', message='manager reported warnings', warning_lines=warnings, warning_markers=warning_markers)
+            else:
+                result.update(status='failed', message='Global update failed; managed backups restored.')
             return 1, result
         for dep, target, _, _, stamp, _ in backups:
             baselines[dep['name']] = content_hash(target)
@@ -1000,6 +1031,10 @@ def main(argv=None):
             for dep in data['deps']:
                 detail = ' '.join(dep['command']) if dep.get('status') == 'planned' else dep.get('reason', '')
                 print(f"{dep['name']:<28} {dep['status']}: {detail}")
+                if dep.get('warning_lines'):
+                    print('Markers: ' + ', '.join(dep['warning_markers']))
+                    for line in dep['warning_lines']:
+                        print(line)
         return code
     if args.command == 'update-all':
         code, data = update_all(getattr(args, 'dry_run', False), getattr(args, 'offline', False))
@@ -1008,6 +1043,10 @@ def main(argv=None):
         else:
             print(data['message'])
             print('Not covered: ' + (', '.join(data.get('not_covered', [])) or 'none'))
+            if data.get('warning_lines'):
+                print('Markers: ' + ', '.join(data['warning_markers']))
+                for line in data['warning_lines']:
+                    print(line)
             if data.get('status') == 'planned':
                 print(' '.join(data['command']))
         return code

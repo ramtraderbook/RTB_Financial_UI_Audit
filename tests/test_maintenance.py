@@ -112,6 +112,33 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return code, json.loads(out.getvalue())
 
+    def test_manager_warnings_fail_closed_and_redact(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original = lock.read_bytes()
+        for command in ('update', 'update-all'):
+            def run(args, **kwargs):
+                self.assertNotIn('--bypass-audit', args)
+                (self.skill / 'SKILL.md').write_text(self.original + 'updated', encoding='utf-8')
+                lock.write_text('{"skills": {}}', encoding='utf-8')
+                return subprocess.CompletedProcess(args, 0, 'WARNING token=short Bearer abc ghp_fake123', 'Flagged risk password=bad\n' + 'unsafe ' + ('word ' * 60))
+            output, error = io.StringIO(), io.StringIO()
+            with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module.shutil, 'which', side_effect=lambda n: 'fake-npx' if n == 'npx' else None), mock.patch.object(module.subprocess, 'run', side_effect=run), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main([command, '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(error.getvalue(), '')
+            data = json.loads(output.getvalue())
+            item = data if command == 'update-all' else next(d for d in data['deps'] if d['name'] == 'design-review')
+            self.assertEqual(item['status'], 'needs_authorization')
+            self.assertEqual(item.get('reason', item.get('message')), 'manager reported warnings')
+            self.assertEqual(set(item['warning_markers']), {'warning', 'flagged', 'risk', 'unsafe'})
+            self.assertTrue(all(len(line) <= 200 for line in item['warning_lines']))
+            self.assertNotIn('short', output.getvalue())
+            self.assertNotIn('ghp_fake123', output.getvalue())
+            self.assertNotIn('Bearer abc', output.getvalue())
+            self.assertNotIn('password=bad', output.getvalue())
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertEqual(lock.read_bytes(), original)
+
     def test_old_lock_with_live_owner_cannot_be_reclaimed(self):
         state = self.home / 'state'
         lock = module.maintenance_lock(state)
