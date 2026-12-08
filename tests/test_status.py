@@ -1,0 +1,154 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'rtb-financial-ui-audit/scripts/rtb_ui_update.py'
+NAMES = ['gentle-ui-design', 'impeccable-design-polish', 'web-design-guidelines', 'minimalist-ui', 'design-review', 'design-taste-frontend', 'ui-ux-pro-max', 'visualization']
+
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.env = os.environ.copy()
+        self.env.update(RTB_UI_AUDIT_USER_HOME=str(self.home), RTB_UI_AUDIT_HOME=str(self.home / 'state'), RTB_UI_AUDIT_NO_PROBES='1', PI_CODING_AGENT_DIR=str(self.home / 'pi-agent'))
+
+    def skill(self, name, root='.agents/skills', desc='A useful skill'):
+        path = self.home / root / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: "{desc}"\n---\n', encoding='utf-8')
+        return path
+
+    def link_dir(self, link, target):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            if os.name != 'nt':
+                self.skipTest('directory symlinks unavailable')
+            junction = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], capture_output=True, text=True)
+            if junction.returncode:
+                self.skipTest('directory symlinks and junctions unavailable')
+
+    def run_cli(self, command='status', *args):
+        return subprocess.run([sys.executable, str(SCRIPT), '--json', *args, command], env=self.env, cwd=self.home, text=True, capture_output=True)
+
+    def data(self, command='status', *args, code=0):
+        result = self.run_cli(command, *args)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertEqual(result.stderr, '')
+        return json.loads(result.stdout)
+
+    def test_discovery_schema_lock_and_idempotency(self):
+        for name in NAMES:
+            self.skill(name)
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.write_text(json.dumps({'skills': {'visualization': {'source': 'owner/repo', 'sourceUrl': 'https://example.test/repo', 'commit': 'abc', 'skillFolderHash': 'xyz', 'installedAt': 'then', 'updatedAt': 'now'}}}), encoding='utf-8')
+        first = self.data()
+        second = self.data()
+        first.pop('generated_at'); second.pop('generated_at')
+        self.assertEqual(first, second)
+        self.assertEqual({d['name'] for d in first['deps']}, set(NAMES))
+        for dep in first['deps']:
+            self.assertTrue({'name','required','status','resolved_path','link_target','source','commit','hash','locally_modified','agents','issues'} <= dep.keys())
+            self.assertEqual(dep['status'], 'ok')
+        tracked = next(d for d in first['deps'] if d['name'] == 'visualization')
+        self.assertEqual(tracked['source'], 'owner/repo')
+        self.assertEqual(tracked['commit'], 'abc')
+        self.assertEqual(next(d for d in first['deps'] if d['name'] == 'minimalist-ui')['source'], 'untracked')
+        self.assertEqual({p.name for p in (self.home / 'state').iterdir()}, {'state.json'})
+        self.assertTrue({'tools','self'} <= first.keys())
+
+    def test_symlink_stub_divergence_and_modification(self):
+        base = self.skill('visualization')
+        link = self.home / '.claude/skills/visualization'
+        self.link_dir(link, base)
+        dep = next(d for d in self.data()['deps'] if d['name'] == 'visualization')
+        self.assertEqual(len(dep['locations']), 2)
+        self.assertTrue(any(x['link_target'] for x in dep['locations']))
+        self.assertNotIn('divergent', dep['issues'])
+        (base / 'extra.txt').write_text('changed', encoding='utf-8')
+        self.skill('ui-ux-pro-max', desc='Catalog-only listing')
+        self.skill('ui-ux-pro-max', root='.claude/skills', desc='Full skill')
+        deps = {d['name']: d for d in self.data()['deps']}
+        self.assertTrue(deps['visualization']['locally_modified'])
+        self.assertIn('stub', deps['ui-ux-pro-max']['issues'])
+        self.assertIn('divergent', deps['ui-ux-pro-max']['issues'])
+
+    def test_link_selected_as_canonical(self):
+        target = self.skill('visualization', root='external')
+        link = self.home / '.agents/skills/visualization'
+        self.link_dir(link, target)
+        dep = next(d for d in self.data('status', '--dry-run')['deps'] if d['name'] == 'visualization')
+        self.assertEqual(dep['resolved_path'], str(target.resolve()))
+        self.assertEqual(dep['link_target'], str(target.resolve()))
+        self.assertNotIn('divergent', dep['issues'])
+
+    def test_doctor_missing_and_dry_run(self):
+        result = self.data('doctor', '--dry-run', code=1)
+        self.assertTrue(result['diagnostics'])
+        self.assertFalse((self.home / 'state').exists())
+        self.assertTrue(any('missing' in d.lower() for d in result['diagnostics']))
+        self.skill('visualization')
+        self.data('status', '--dry-run')
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_invalid_frontmatter_and_package_version_order(self):
+        first = self.skill('gentle-ui-design', root='AppData/Local/pnpm/store/v11/links/@/gentle-pi/old/hash/node_modules/gentle-pi/skills')
+        second = self.skill('gentle-ui-design', root='AppData/Local/pnpm/store/v11/links/@/gentle-pi/new/hash/node_modules/gentle-pi/skills')
+        os.utime(first.parents[4], (100, 100))
+        os.utime(second.parents[4], (200, 200))
+        self.skill('minimalist-ui').joinpath('SKILL.md').write_text('---\nname: wrong\n---\n', encoding='utf-8')
+        deps = {d['name']: d for d in self.data('status', '--dry-run')['deps']}
+        self.assertEqual(deps['gentle-ui-design']['resolved_path'], str(second.resolve()))
+        self.assertIn('invalid name', deps['minimalist-ui']['issues'])
+        self.assertIn('missing description', deps['minimalist-ui']['issues'])
+
+    def test_text_status_includes_tools_and_self(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), 'status', '--dry-run'], env=self.env, cwd=self.home, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('chrome-devtools-mcp', result.stdout)
+        self.assertIn('rtb-financial-ui-audit', result.stdout)
+
+    def test_healthy_doctor_with_disabled_probes(self):
+        for name in NAMES + ['rtb-financial-ui-audit']:
+            target = self.skill(name)
+            self.link_dir(self.home / '.claude/skills' / name, target)
+        for root in ('.pi/agent', '.gentle-shell/agent'):
+            config = self.home / root / 'mcp.json'
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({'mcpServers': {'chrome-devtools': {}}}), encoding='utf-8')
+        data = self.data('doctor', '--dry-run')
+        self.assertEqual(data['diagnostics'], [])
+
+    def test_hash_scope_is_reported(self):
+        self.skill('visualization')
+        dep = next(d for d in self.data('status', '--dry-run')['deps'] if d['name'] == 'visualization')
+        self.assertIn('credential', dep['hash_scope'].lower())
+        self.assertIn('symlink', dep['hash_scope'].lower())
+        self.assertIn('.git', dep['hash_scope'])
+
+    def test_unimplemented_commands(self):
+        for command in ('check','update','update-all','rollback'):
+            result = self.run_cli(command)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout.strip(), 'not implemented yet')
+            self.assertEqual(result.stderr, '')
+
+    def test_mcp_keys_only_and_disabled_probes(self):
+        p = self.home / '.pi/agent/mcp.json'
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({'mcpServers': {'chrome-devtools': {'secret': 'NEVER_PRINT'}}}), encoding='utf-8')
+        result = self.run_cli('status', '--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('NEVER_PRINT', result.stdout)
+        tool = next(t for t in json.loads(result.stdout)['tools'] if t['name'] == 'chrome-devtools-mcp')
+        self.assertEqual(tool['agents']['pi'], 'configured')
+        self.assertEqual(tool['agents']['codex'], 'unknown')
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,26 @@
+{
+  "agent_discovery": {
+    "codex": ["~/.agents/skills", "~/.codex/skills"],
+    "claude-code": ["~/.claude/skills"],
+    "pi": ["~/.pi/agent/skills", "~/.agents/skills"],
+    "gentle-shell": ["$PI_CODING_AGENT_DIR/skills", "~/.agents/skills"]
+  },
+  "candidate_locations": ["~/.agents/skills/{name}", "~/.claude/skills/{name}", "~/.codex/skills/{name}", "~/.pi/agent/skills/{name}", "$PI_CODING_AGENT_DIR/skills/{name}", "~/.gentle-shell/agent/skills/{name}"],
+  "self": {"name": "rtb-financial-ui-audit", "aliases": []},
+  "dependencies": [
+    {"name":"gentle-ui-design", "aliases":[], "upstream_repo":"https://github.com/Gentleman-Programming/gentle-shell", "package":"gentle-pi", "skill_id":"gentle-ui-design", "skillPath":"skills/gentle-ui-design/SKILL.md", "install_method":"gentle-pi-package", "update_method":"gentle-shell/gentle-pi package update", "candidate_locations":["~/AppData/Local/pnpm/store/v11/links/@/gentle-pi/*/*/node_modules/gentle-pi/skills/{name}"], "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["UI and UX design"], "required":true, "auto_safe":false, "recovery":"restore previous gentle-pi package version"},
+    {"name":"impeccable-design-polish", "aliases":[], "upstream_repo":"https://github.com/nexu-io/open-design", "skill_id":"impeccable-design-polish", "skillPath":"skills/impeccable-design-polish/SKILL.md", "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["visual critique", "design polish"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"web-design-guidelines", "aliases":[], "upstream_repo":"https://github.com/nexu-io/open-design", "skill_id":"web-design-guidelines", "skillPath":"skills/web-design-guidelines/SKILL.md", "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["UI code review", "accessibility", "layout"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"minimalist-ui", "aliases":[], "upstream_repo":"https://github.com/nexu-io/open-design", "skill_id":"minimalist-ui", "skillPath":"skills/minimalist-skill/SKILL.md", "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["minimalist UI", "visual simplification"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"design-review", "aliases":[], "upstream_repo":"https://github.com/nexu-io/open-design", "skill_id":"design-review", "skillPath":"skills/design-review/SKILL.md", "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["visual review", "before and after screenshots"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"design-taste-frontend", "aliases":[], "upstream_repo":"https://github.com/nexu-io/open-design", "skill_id":"design-taste-frontend", "skillPath":"skills/taste-skill/SKILL.md", "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["landing pages", "portfolios", "redesign"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"ui-ux-pro-max", "aliases":[], "upstream_repo":"https://github.com/nextlevelbuilder/ui-ux-pro-max-skill", "skill_id":"ui-ux-pro-max", "skillPath":null, "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["design systems", "UX", "typography", "palettes"], "required":true, "auto_safe":true, "recovery":"restore backup"},
+    {"name":"visualization", "aliases":[], "upstream_repo":"https://github.com/atlassian-labs/data-visualization-skill", "skill_id":"visualization", "skillPath":null, "install_method":"skills-cli", "update_method":"skills-cli", "agents":["codex","claude-code","pi","gentle-shell"], "capabilities":["chart selection", "Plotly", "data visualization"], "required":true, "auto_safe":true, "recovery":"restore backup"}
+  ],
+  "tools": [
+    {"name":"chrome-devtools-mcp", "repository":"https://github.com/ChromeDevTools/chrome-devtools-mcp", "server_name":"chrome-devtools", "required":true, "detection_hints":{"codex":"~/.codex/config.toml (CLI probe)","claude-code":"~/.claude.json (CLI probe only)","pi":"~/.pi/agent/mcp.json", "gentle-shell":"~/.gentle-shell/agent/mcp.json"}},
+    {"name":"@playwright/test", "repository":"https://github.com/microsoft/playwright", "scope":"project", "required":true},
+    {"name":"@axe-core/playwright", "repository":"https://github.com/dequelabs/axe-core", "scope":"project", "required":true},
+    {"name":"lighthouse", "scope":"project", "required":false}
+  ]
+}
