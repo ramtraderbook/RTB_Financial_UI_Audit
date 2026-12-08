@@ -63,6 +63,40 @@ class MissingInstallTests(unittest.TestCase):
         self.assertIn(str(independent), next(d for d in result['deps'] if d['name'] == 'visualization')['preserved_wildcard_matches'])
         self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
 
+    def test_canonical_location_overrides_wildcard_preservation(self):
+        self.check_location_overrides_wildcard(True)
+
+    def test_explicit_location_overrides_wildcard_preservation(self):
+        self.check_location_overrides_wildcard(False)
+
+    def check_location_overrides_wildcard(self, canonical):
+        for canonical in (canonical,):
+            with self.subTest(canonical=canonical):
+                manifest = module.read_json(module.MANIFEST, {})
+                root = '.agents/skills' if canonical else 'custom/skills'
+                manifest['candidate_locations'].extend([f'~/{root}/*', f'~/{root}/{{name}}'])
+                module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+                target = self.home / root / 'visualization'
+                lock = self.home / '.agents/.skill-lock.json'
+                before = lock.read_bytes()
+                state = self.home / 'state/state.json'
+                before_state = state.read_bytes() if state.exists() else None
+                def runner(command):
+                    target.mkdir(parents=True)
+                    (target / 'SKILL.md').write_text('rejected', encoding='utf-8')
+                    if canonical:
+                        (target / 'link').symlink_to('SKILL.md')
+                    return 1
+                with mock.patch.object(module, 'run_command', side_effect=runner):
+                    code, result = self.execute_update()
+                item = next(d for d in result['deps'] if d['name'] == 'visualization')
+                self.assertEqual((code, item['status'], item['reason']), (1, 'failed', 'installation or validation failed'))
+                self.assertNotIn(str(target), item.get('preserved_wildcard_matches', []))
+                self.assertFalse(target.exists())
+                self.assertTrue(any(p.read_text(encoding='utf-8') == 'rejected' for p in (self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
+                self.assertEqual(lock.read_bytes(), before)
+                self.assertEqual(state.read_bytes() if state.exists() else None, before_state)
+
     def test_wildcard_with_extra_excluded_file_is_preserved(self):
         manifest = module.read_json(module.MANIFEST, {})
         manifest['candidate_locations'].append('~/wild/*/{name}')

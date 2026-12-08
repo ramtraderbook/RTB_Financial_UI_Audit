@@ -130,6 +130,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                             patterns.add(expanded)
                             if not glob.has_magic(expanded):
                                 candidates.add(Path(expanded))
+                explicit = candidates.copy()
                 candidates.update(Path(p) for pattern in patterns for p in glob.glob(pattern))
                 existed = {p for p in candidates if os.path.lexists(p)}
                 manager_lock = home / '.agents/.skill-lock.json'
@@ -167,7 +168,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     preserved = []
                     for index, path in enumerate(sorted(candidates - existed, key=str)):
                         if os.path.lexists(path):
-                            wildcard = any(glob.has_magic(pattern) and fnmatch.fnmatch(str(path), pattern) for pattern in patterns)
+                            wildcard = path != primary and path not in explicit and any(glob.has_magic(pattern) and fnmatch.fnmatch(str(path), pattern) for pattern in patterns)
                             if wildcard:
                                 try:
                                     matches = primary_hash is not None and full_tree_hash(path) == primary_hash
