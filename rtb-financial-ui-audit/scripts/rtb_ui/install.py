@@ -67,6 +67,53 @@ def shim_owned(content, target):
     return text in templates
 
 
+def backup_shim(path, data, home):
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    backup = state_dir / 'backups' / 'shims' / stamp
+    backup.mkdir(parents=True, exist_ok=False)
+    destination = backup / path.name
+    destination.write_bytes(data)
+    return destination
+
+
+def write_fd(fd, data):
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = memoryview(data)
+    while remaining:
+        count = os.write(fd, remaining)
+        if count <= 0:
+            raise OSError('short shim write')
+        remaining = remaining[count:]
+    os.ftruncate(fd, len(data))
+    os.fsync(fd)
+
+
+def refresh_owned_shim(path, content, existing, info, home):
+    backup = backup_shim(path, existing, home)
+    fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise OSError('shim identity or link count changed')
+        try:
+            write_fd(fd, content)
+            if path.suffix != '.cmd':
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(fd, 0o755)
+                else:
+                    os.chmod(path, 0o755)
+        except OSError as exc:
+            try:
+                write_fd(fd, existing)
+            except OSError as restore_exc:
+                raise OSError(f'{exc}; shim restoration failed: {restore_exc}; backup: {backup}') from exc
+            raise
+    finally:
+        os.close(fd)
+    return backup
+
+
 def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, bin_dir=None, *, manifest_path=MANIFEST, run_fn=None):
     home = user_home()
     canonical = Path(__file__).resolve().parents[2]
@@ -112,7 +159,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
         try:
-            existing = path.read_bytes() if exists and not link and path.is_file() else None
+            info = path.lstat() if exists and not link else None
+            existing = path.read_bytes() if info is not None and stat.S_ISREG(info.st_mode) else None
             target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
             ours = existing is not None and shim_owned(existing, target)
             if uninstall:
@@ -128,21 +176,25 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 path.unlink()
             elif status in ('created', 'updated'):
                 if exists and not ours:
-                    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
-                    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-                    backup = state_dir / 'backups' / 'shims' / stamp
-                    backup.mkdir(parents=True, exist_ok=False)
-                    shutil.copy2(path, backup / path.name)
-                    actions[-1]['backup'] = str(backup / path.name)
+                    backup = backup_shim(path, existing, home)
+                    shutil.copystat(path, backup)
+                    actions[-1]['backup'] = str(backup)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = None
                 try:
-                    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-                        temp_path = Path(temp.name)
-                        temp.write(content)
-                    if path.suffix != '.cmd':
-                        temp_path.chmod(0o755)
-                    os.replace(temp_path, path)
+                    try:
+                        temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+                    except PermissionError:
+                        if not (exists and ours):
+                            raise
+                        actions[-1]['backup'] = str(refresh_owned_shim(path, content, existing, info, home))
+                    else:
+                        with temp:
+                            temp_path = Path(temp.name)
+                            temp.write(content)
+                        if path.suffix != '.cmd':
+                            temp_path.chmod(0o755)
+                        os.replace(temp_path, path)
                 finally:
                     if temp_path is not None and temp_path.exists():
                         temp_path.unlink()

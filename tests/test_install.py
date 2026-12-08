@@ -190,6 +190,77 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.run_cli('install')[0], 0)
         self.assertEqual(other.read_bytes(), original)
 
+    def prepare_cmd_shim(self):
+        if os.name == 'nt':
+            target = SCRIPT.parent / 'rtb-ui-update.cmd'
+            (self.home / 'bin/rtb-ui-update.cmd').write_bytes(
+                f'@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "{target}" %*\r\n'.encode())
+
+    def test_owned_shim_permission_fallback(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        self.prepare_cmd_shim()
+        with mock.patch.object(install.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('bin denied')):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), install.shell_shim(SCRIPT.parent / 'rtb-ui-update.sh').encode())
+        self.assertEqual(next((self.home / 'state/backups/shims').glob('*/rtb-ui-update')).read_bytes(), original)
+
+    def test_owned_shim_fallback_refuses_identity_mismatch(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        actual = shim.stat()
+        changed = mock.Mock(st_mode=actual.st_mode, st_nlink=1, st_dev=actual.st_dev, st_ino=actual.st_ino + 1)
+        self.prepare_cmd_shim()
+        with mock.patch.object(install.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('bin denied')), mock.patch.object(install.os, 'fstat', return_value=changed):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertEqual(shim.read_bytes(), original)
+
+    def test_owned_shim_fallback_restores_partial_write(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        write = os.write
+        calls = 0
+        def fail_once(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return write(fd, data[:7])
+            if calls == 2:
+                raise OSError('injected write failure')
+            return write(fd, data)
+        self.prepare_cmd_shim()
+        with mock.patch.object(install.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('bin denied')), mock.patch.object(install.os, 'write', side_effect=fail_once):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertGreaterEqual(calls, 3)
+        self.assertEqual(shim.read_bytes(), original)
+
+    def test_owned_shim_fallback_refuses_hardlink(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        other = self.home / 'other'
+        os.link(shim, other)
+        self.prepare_cmd_shim()
+        with mock.patch.object(install.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('bin denied')):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertEqual(other.read_bytes(), original)
+
     def test_default_refresh_callable(self):
         from rtb_ui import install
         with mock.patch.object(install.shutil, 'which', return_value='gentle-ai'), mock.patch.object(install.subprocess, 'run') as run:

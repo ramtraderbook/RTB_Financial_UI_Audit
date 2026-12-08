@@ -19,6 +19,21 @@ class LaunchTests(unittest.TestCase):
 
 
 class WrapperTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('bash'), 'bash unavailable')
+    def test_generated_shim_executes_apostrophe_target(self):
+        from rtb_ui import install
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "owner's checkout" / 'launcher.sh'
+            target.parent.mkdir()
+            target.write_text('printf "<%s>\\n" "$@"\nexit 23\n', encoding='utf-8')
+            target.chmod(0o644)
+            shim = Path(tmp) / 'shim'
+            shim.write_text(install.shell_shim(target), encoding='utf-8')
+            result = subprocess.run([shutil.which('bash'), str(shim), 'hello world', 'second' ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertEqual(result.stdout, "<hello world>\n<second>\n")
+            self.assertEqual(result.stderr.replace('bash.exe: warning: could not find /tmp, please create!\n', ''), '')
+
     def test_bash_wrapper_through_external_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
