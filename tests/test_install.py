@@ -422,6 +422,29 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(protected.is_symlink())
                 self.assertEqual((backup.read_bytes(), marker.read_bytes()), (b'backup', before))
 
+    def test_pending_missing_shim_blocks_dangling_launcher_alias(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        protected = self.home / 'missing-shim'
+        destination = self.home / 'alternate/rtb-ui-update'
+        destination.parent.mkdir()
+        try:
+            destination.symlink_to(protected)
+        except OSError:
+            self.skipTest('file symlinks unavailable')
+        backup = self.home / 'backup'
+        backup.write_bytes(b'backup')
+        marker.write_text(json.dumps({'shim': str(protected), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        for command, args in (('install', ()), ('install', ('--force',)), ('uninstall', ())):
+            with self.subTest(command=command, args=args):
+                code, result = self.run_cli(command, '--bin-dir', str(destination.parent), *args)
+                self.assertEqual(code, 1, result)
+                self.assertTrue(any(a['path'] == str(destination) and 'journal' in a.get('reason', '').lower() for a in result['actions']))
+                self.assertTrue(destination.is_symlink())
+                self.assertFalse(protected.exists())
+                self.assertEqual((backup.read_bytes(), marker.read_bytes()), (b'backup', before))
+
     def test_pending_journal_blocks_hardlink_alias(self):
         marker = self.home / 'state/shim-recovery.json'
         marker.parent.mkdir()

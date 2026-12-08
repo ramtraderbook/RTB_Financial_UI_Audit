@@ -92,6 +92,13 @@ def pending_shim(home):
         return None, f'Unparseable or unreadable shim recovery journal: {marker}; inspect it before changing launchers.'
 
 
+def symlink_target(path):
+    target = os.readlink(path)
+    if os.name == 'nt' and target.startswith('\\\\?\\'):
+        target = ('\\\\' + target[8:]) if target[4:8].upper() == 'UNC\\' else target[4:]
+    return path.parent / target
+
+
 def shim_recovery_protected(path, pending_path, bindir, home, uninstall, explicit_bin_dir):
     """Fail closed on uncertain identity without probing an unrelated missing shim."""
     try:
@@ -100,14 +107,11 @@ def shim_recovery_protected(path, pending_path, bindir, home, uninstall, explici
         if pending_path is not None and os.path.normcase(path.name) == os.path.normcase(pending_path.name) and same_real_path(path.parent, pending_path.parent):
             return True
         try:
-            path.lstat()
+            path_info = path.lstat()
         except FileNotFoundError:
             if pending_path is not None:
                 try:
-                    target = os.readlink(pending_path)
-                    if os.name == 'nt' and target.startswith('\\\\?\\'):
-                        target = ('\\\\' + target[8:]) if target[4:8].upper() == 'UNC\\' else target[4:]
-                    return same_real_path(path, pending_path.parent / target)
+                    return same_real_path(path, symlink_target(pending_path))
                 except OSError:
                     pass  # An unrelated missing destination needs no target stat.
             return False
@@ -116,7 +120,7 @@ def shim_recovery_protected(path, pending_path, bindir, home, uninstall, explici
         try:
             pending_path.lstat()
         except FileNotFoundError:
-            return False
+            return same_real_path(symlink_target(path) if stat.S_ISLNK(path_info.st_mode) else path, pending_path)
         if same_real_path(path, pending_path):
             return True
         try:
