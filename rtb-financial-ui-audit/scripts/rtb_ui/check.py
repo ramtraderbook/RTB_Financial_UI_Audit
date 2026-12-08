@@ -145,9 +145,15 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
     if save_cache and not dry_run:
-        state['last_check'] = result
-        state['last_check_strategy'] = strategy
-        write_state(state_dir, state)
+        if unavailable:
+            if 'last_check' in state:
+                state.pop('last_check')
+                state.pop('last_check_strategy', None)
+                write_state(state_dir, state)
+        else:
+            state['last_check'] = result
+            state['last_check_strategy'] = strategy
+            write_state(state_dir, state)
     return result
 
 

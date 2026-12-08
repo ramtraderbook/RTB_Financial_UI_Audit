@@ -44,6 +44,16 @@ class CheckTests(CheckFixture, unittest.TestCase):
             self.assertFalse(retried['offline'])
             self.assertEqual(fetch.call_count, 3)
 
+    def test_failed_refresh_without_prior_cache_does_not_create_state(self):
+        state = self.home / 'state/state.json'
+        self.assertFalse(state.exists())
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('unavailable')) as fetch:
+            result = self.run_check('--save-cache')
+        self.assertTrue(result['offline'])
+        self.assertFalse(result['reused'])
+        self.assertFalse(state.exists())
+        fetch.assert_called_once()
+
     def test_manager_exit_codes_and_unparseable_fallback(self):
         output = 'Checking skills from source: owner/repo\n↑ visualization has an update\n'
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
