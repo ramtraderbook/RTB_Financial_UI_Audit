@@ -737,16 +737,39 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 if dry_run:
                     item['status'] = 'planned'
                     continue
+                candidates = set()
+                for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
+                    for alias in [name] + dep.get('aliases', []):
+                        expanded = expand_path(template.replace('{name}', alias), home)
+                        if expanded and not glob.has_magic(expanded):
+                            candidates.add(Path(expanded))
+                existed = {p for p in candidates if os.path.lexists(p)}
+                manager_lock = home / '.agents/.skill-lock.json'
+                original_lock = manager_lock.read_bytes() if manager_lock.is_file() else None
                 warnings = []; warning_markers = []
                 try:
                     code = run_command(command)
                     warnings = getattr(code, 'warning_lines', [])
                     warning_markers = getattr(code, 'warning_markers', [])
-                    installed = resolve_dependency(dep, manifest, home, read_lock(home), {})
-                    valid = code == 0 and not warnings and installed['resolved_path'] and not installed['issues']
+                    new_lock = read_lock(home)
+                    installed = resolve_dependency(dep, manifest, home, new_lock, {})
+                    valid = (code == 0 and not warnings and installed['resolved_path'] and not installed['issues']
+                             and name in new_lock and all(installed['agents'][agent]['visible'] for agent in agents))
                 except Exception:
                     valid = False
                 if not valid:
+                    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+                    quarantine = state_dir / 'backups' / 'rejected-installs' / stamp
+                    for index, path in enumerate(sorted(candidates - existed, key=str)):
+                        if os.path.lexists(path):
+                            quarantine.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(path), str(quarantine / str(index)))
+                    if original_lock is not None:
+                        manager_lock.parent.mkdir(parents=True, exist_ok=True)
+                        manager_lock.write_bytes(original_lock)
+                    elif os.path.lexists(manager_lock):
+                        quarantine.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(manager_lock), str(quarantine / 'manager-lock.json'))
                     item.update(status='needs_authorization' if warnings else 'failed', reason='manager reported warnings' if warnings else 'installation or validation failed')
                     if warnings:
                         item.update(warning_lines=warnings, warning_markers=warning_markers)

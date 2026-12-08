@@ -726,6 +726,9 @@ class MissingInstallTests(unittest.TestCase):
             calls.append(command)
             target.mkdir(parents=True)
             (target / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            copy = self.home / '.claude/skills/visualization'
+            copy.mkdir(parents=True)
+            (copy / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
             return 0
         with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
             code, result = self.execute_update('--dry-run')
@@ -745,6 +748,31 @@ class MissingInstallTests(unittest.TestCase):
         self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['status'], 'installed')
         state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
         self.assertEqual(state['baselines']['visualization'], module.content_hash(target))
+
+    def test_rejected_add_quarantines_and_restores_lock(self):
+        target = self.home / '.agents/skills/visualization'
+        copy = self.home / '.claude/skills/visualization'
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        for mode in ('warning', 'nonzero', 'missing-copy', 'missing-lock'):
+            with self.subTest(mode=mode):
+                def runner(command):
+                    for path in ([target] if mode == 'missing-copy' else [target, copy]):
+                        path.mkdir(parents=True)
+                        (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Fixture\n---\n', encoding='utf-8')
+                    if mode == 'missing-lock':
+                        lock.write_text('{"skills": {}}', encoding='utf-8')
+                    else:
+                        lock.write_text('{"skills": {"visualization": {}}}', encoding='utf-8')
+                    return module.CommandResult(1 if mode == 'nonzero' else 0, ['WARNING: unsafe'] if mode == 'warning' else [], ['warning'] if mode == 'warning' else [])
+                with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner):
+                    code, result = self.execute_update()
+                item = next(d for d in result['deps'] if d['name'] == 'visualization')
+                self.assertEqual((code, item['status']), (1, 'needs_authorization' if mode == 'warning' else 'failed'))
+                self.assertFalse(target.exists())
+                self.assertFalse(copy.exists())
+                self.assertEqual(lock.read_bytes(), before)
+                self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
 
     def test_invalid_existing_copy_is_not_overwritten(self):
         target = self.home / '.claude/skills/visualization'
