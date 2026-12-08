@@ -643,7 +643,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 code = run_command(command)
                 valid = code == 0 and not frontmatter(target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
                 copy_problems = divergent_copies(info, target) if valid else []
-            except (OSError, ValueError):
+            except Exception:
                 valid = False
                 copy_problems = []
             if copy_problems or not valid:
@@ -733,7 +733,7 @@ def update_all(dry_run=False, offline=False):
             for dep, target, expected, _, _, _ in backups:
                 valid = valid and not frontmatter(target, dep['name'], dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
             copy_problems = [f"{dep['name']}: {problem}" for dep, target, _, _, _, info in backups for problem in divergent_copies(info, target)] if valid else []
-        except (OSError, ValueError):
+        except Exception:
             valid = False
             copy_problems = []
         if copy_problems or not valid:
@@ -788,7 +788,10 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
     info = inventory[name]
     target = Path(info['resolved_path']) if info['resolved_path'] else Path(metadata.get('resolved_path', ''))
-    if not target.is_absolute() or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
+    roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
+             for root in paths if expand_path(root, home)]
+    allowed = any(root.is_relative_to(home.resolve()) and target.resolve().is_relative_to(root) and target.resolve() != root for root in roots)
+    if not target.is_absolute() or not allowed or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
     if dry_run:
         return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}

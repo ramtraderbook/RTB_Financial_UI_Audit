@@ -275,6 +275,25 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
         self.assertFalse((self.skill / 'added.txt').exists())
 
+    def test_runtime_error_restores_update_and_update_all(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original_lock = lock.read_bytes()
+        for command in ('update', 'update-all'):
+            def runner(args):
+                (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+                lock.write_text('{"skills": {}}', encoding='utf-8')
+                raise RuntimeError('manager failed')
+            output, error = io.StringIO(), io.StringIO()
+            with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main([command, '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(error.getvalue(), '')
+            data = json.loads(output.getvalue())
+            status = data['status'] if command == 'update-all' else next(d['status'] for d in data['deps'] if d['name'] == 'design-review')
+            self.assertEqual(status, 'failed')
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertEqual(lock.read_bytes(), original_lock)
+
     def test_manager_removal_restores_skill_and_lock(self):
         lock = self.home / '.agents/.skill-lock.json'
         original = lock.read_bytes()
@@ -308,6 +327,24 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
         self.assertEqual((copy / 'SKILL.md').read_text(encoding='utf-8'), self.original)
         self.assertEqual(lock.read_bytes(), original)
+
+    def test_rollback_rejects_destination_outside_discovery_roots(self):
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        backup = next((self.home / 'state/backups/design-review').iterdir())
+        metadata_path = backup / 'metadata.json'
+        metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+        outside = self.home / 'outside' / 'design-review'
+        metadata['resolved_path'] = str(outside)
+        metadata_path.write_text(json.dumps(metadata), encoding='utf-8')
+        shutil.rmtree(self.skill)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'failed')
+        self.assertFalse(outside.exists())
 
     def test_rollback_restores_missing_folder(self):
         with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
