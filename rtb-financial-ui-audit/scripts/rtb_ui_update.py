@@ -194,7 +194,25 @@ def mcp_json_status(path, name):
     return 'configured' if name in obj['mcpServers'] else 'not_configured'
 
 
-def tool_status(manifest, home, disabled, project=None):
+def project_inventory(project=None):
+    if project is not None:
+        root = Path(project).expanduser().resolve()
+        candidates = [root / 'package.json']
+    else:
+        cwd = Path.cwd().resolve()
+        root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), None)
+        if root is None:
+            return None, []
+        try:
+            children = sorted((p for p in root.iterdir() if not p.name.startswith('.')
+                               and p.name != 'node_modules' and p.is_dir() and not p.is_symlink()), key=lambda p: p.name)[:50]
+        except OSError:
+            children = []
+        candidates = [root / 'package.json'] + [p / 'package.json' for p in children]
+    return root, [p for p in candidates if p.is_file()]
+
+
+def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
     tools = []
     for tool in manifest['tools']:
         item = {'name': tool['name'], 'required': tool['required']}
@@ -204,14 +222,20 @@ def tool_status(manifest, home, disabled, project=None):
                               'pi': mcp_json_status(home / '.pi/agent/mcp.json', name),
                               'gentle-shell': mcp_json_status(home / '.gentle-shell/agent/mcp.json', name)}
         else:
-            if project is None:
-                item['status'] = 'project-level (checked per project)'
+            if project_root is None:
+                item['status'] = 'project-level (no project detected)'
             else:
-                project = Path(project)
-                data = read_json(project / 'package.json', {})
-                deps = data.get('devDependencies', {}) if isinstance(data, dict) else {}
-                installed = (project / 'node_modules' / tool['name']).is_dir()
-                item['status'] = 'configured' if tool['name'] in deps or installed else 'not_configured'
+                item['status'] = 'not found in project'
+                for package in package_paths:
+                    data = read_json(package, {})
+                    deps = data.get('devDependencies', {}) if isinstance(data, dict) else {}
+                    if isinstance(deps, dict) and tool['name'] in deps:
+                        item['status'] = f'configured ({package.relative_to(project_root).as_posix()})'
+                        break
+                else:
+                    installed = project_root / 'node_modules' / tool['name']
+                    if installed.is_dir():
+                        item['status'] = f'configured ({installed.relative_to(project_root).as_posix()})'
         tools.append(item)
     return tools
 
@@ -238,8 +262,11 @@ def collect(dry_run=False, project=None, no_probes=False):
         write_state(state_dir, state)
     self_dep = manifest['self']
     disabled = no_probes or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
+    project_root, package_paths = project_inventory(project)
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
-            'tools': tool_status(manifest, home, disabled, project),
+            'project_root': str(project_root) if project_root else None,
+            'package_json_paths': [p.relative_to(project_root).as_posix() for p in package_paths],
+            'tools': tool_status(manifest, home, disabled, project_root, package_paths),
             'self': {'name': self_dep['name'], 'agents': agent_visibility(self_dep['name'], self_dep.get('aliases', []), manifest, home)},
             'probes_disabled': disabled,
             'runtime': {name: bool(shutil.which(name)) for name in ('python', 'node', 'npx', 'git')}}
@@ -267,7 +294,7 @@ def diagnostics(data):
     for tool in data['tools']:
         if 'agents' in tool and tool['name'] != 'playwright':
             for agent, status in tool['agents'].items():
-                fallback = next((t for t in data['tools'] if t['name'] == 'playwright'), {}).get('agents', {}).get(agent) == 'configured' or any(t['name'] == '@playwright/test' and t.get('status') == 'configured' for t in data['tools'])
+                fallback = next((t for t in data['tools'] if t['name'] == 'playwright'), {}).get('agents', {}).get(agent) == 'configured' or any(t['name'] == '@playwright/test' and t.get('status', '').startswith('configured (') for t in data['tools'])
                 if status != 'configured' and not fallback and not (status == 'unknown' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
                     result.append(f"{tool['name']}: {agent} MCP {status}; verify configuration")
     for name, available in data['runtime'].items():
@@ -280,7 +307,7 @@ def fallback_warnings(data):
     tools = {tool['name']: tool for tool in data['tools']}
     chrome = tools.get('chrome-devtools-mcp', {}).get('agents', {})
     playwright = tools.get('playwright', {}).get('agents', {})
-    project = tools.get('@playwright/test', {}).get('status') == 'configured'
+    project = tools.get('@playwright/test', {}).get('status', '').startswith('configured (')
     return [f'chrome-devtools-mcp: {agent} MCP {status}; Playwright fallback available'
             for agent, status in chrome.items()
             if status == 'not_configured' and (playwright.get(agent) == 'configured' or project)]
@@ -828,7 +855,7 @@ def main(argv=None):
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--dry-run', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--offline', action='store_true', default=argparse.SUPPRESS)
-    common.add_argument('--project', default=argparse.SUPPRESS)
+    common.add_argument('--project', default=argparse.SUPPRESS, help='inspect this project directory; otherwise detect the current Git repository')
     common.add_argument('--no-probes', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--max-age', type=float, default=argparse.SUPPRESS, metavar='MINUTES', help='reuse a recent check for up to MINUTES')
     common.add_argument('--policy', choices=['auto-safe', 'check-only'], default=argparse.SUPPRESS)

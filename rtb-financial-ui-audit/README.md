@@ -4,7 +4,16 @@
 
 ## Quick start
 
-1. Make the canonical skill directory available to your agent using a link or junction, and verify discovery in a fresh or refreshed session. See [agent compatibility](references/agent-compatibility.md).
+1. On a new machine, clone this repository and run from its root:
+
+   ```bash
+   git clone <repository-url> RTB_Financial_UI_Audit
+   cd RTB_Financial_UI_Audit
+   python rtb-financial-ui-audit/scripts/rtb_ui_update.py install
+   rtb-ui-update doctor
+   ```
+
+   Ensure the installer's shim directory (default `~/bin`) is on `PATH`; otherwise run `python rtb-financial-ui-audit/scripts/rtb_ui_update.py doctor`. Verify discovery in a fresh or refreshed session. See [agent compatibility](references/agent-compatibility.md).
 2. Start an audit from the target project:
 
    | Agent | Invocation |
@@ -16,6 +25,10 @@
 3. The skill runs dependency preflight, assesses the project and presents evidence and findings before proposing changes. Use `fix` only for approved corrections.
 
 Modes are skill arguments, not native commands: `audit` (default), `quick`, `deep`, `fix`, `verify`, `maintenance`, `maintenance --apply`, `doctor`, and `design-system`. See [SKILL.md](SKILL.md) for scope and safety rules.
+
+### Verified on this machine (2026-12-08)
+
+Discovery was confirmed in Claude Code 2.1.337, Pi 1.7.0 and Gentle Shell. Codex 0.169.0 discovery was confirmed only with `codex exec -s danger-full-access`; its default elevated Windows sandbox fails before loading any skill with ``elevated Windows sandbox requires effective `:root` read access``. The unrestricted sandbox mode has security implications; use it only in a trusted environment. These results do not guarantee discovery on another machine.
 
 ## Architecture and dependencies
 
@@ -46,6 +59,8 @@ After a PATH wrapper is installed, use `rtb-ui-update`; without one, replace it 
 
 | Command | Purpose |
 |---|---|
+| `rtb-ui-update install` | Install skill links and command shims |
+| `rtb-ui-update uninstall` | Remove the managed installation |
 | `rtb-ui-update status` | Inventory sources, resolved paths and availability |
 | `rtb-ui-update doctor` | Diagnose issues; exits 1 when issues are found |
 | `rtb-ui-update check` | Compare recorded hashes with upstream; report unknown when offline or requests fail |
@@ -55,7 +70,14 @@ After a PATH wrapper is installed, use `rtb-ui-update`; without one, replace it 
 
 The commands above accept `--json`, `--dry-run`, `--offline`, `--project <dir>`, `--no-probes`, `--max-age <minutes>` and `--policy auto-safe|check-only`. `--project` enables project-level tool checks; `--max-age` reuses a recent check when the lock is unchanged. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.
 
-**Pending parallel implementation:** `install [--dry-run] [--force] [--bin-dir <dir>] [--agent-dir <dir>]` and `uninstall` are planned subcommands, not present in the CLI help checked for this documentation. Verify their final `--help` before using them.
+`install` and `uninstall` also accept `--agent-dir <dir>` (repeatable) and `--bin-dir <dir>`, plus the common flags above and `-h` / `--help`. `install` alone accepts `--force`, which replaces foreign links but never real files or directories. For example:
+
+```bash
+rtb-ui-update install --dry-run --agent-dir <dir> --bin-dir <dir>
+rtb-ui-update uninstall --dry-run --agent-dir <dir> --bin-dir <dir>
+```
+
+Use the same custom directories when uninstalling. Check `install --help` and `uninstall --help` for the installed version.
 
 ### Recovery
 

@@ -2,6 +2,19 @@
 
 A portable orchestrator for evidence-based financial UI audits across Codex, Claude Code, Pi and Gentle Shell. Start with the [skill README](rtb-financial-ui-audit/README.md) for usage, dependencies, maintenance and limitations.
 
+## First-time setup
+
+Clone this repository, then from its root install the skill and check its configuration:
+
+```bash
+git clone <repository-url> RTB_Financial_UI_Audit
+cd RTB_Financial_UI_Audit
+python rtb-financial-ui-audit/scripts/rtb_ui_update.py install
+rtb-ui-update doctor
+```
+
+Ensure the installer's shim directory (default `~/bin`) is on `PATH`; otherwise use the Python script to run `doctor`. To remove the installation, run `rtb-ui-update uninstall`. For install and uninstall options, see the [skill README](rtb-financial-ui-audit/README.md#terminal-maintenance).
+
 ## Repository layout
 
 - `rtb-financial-ui-audit/` — canonical skill, manifest, references, profiles, templates and maintenance scripts.

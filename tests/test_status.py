@@ -231,13 +231,44 @@ class StatusTests(unittest.TestCase):
     def test_project_tools_and_playwright_mcp(self):
         default = self.data('status', '--dry-run')
         tools = {t['name']: t for t in default['tools']}
-        self.assertEqual(tools['@playwright/test']['status'], 'project-level (checked per project)')
+        self.assertEqual(tools['@playwright/test']['status'], 'project-level (no project detected)')
         self.assertIn('playwright', tools)
         project = self.home / 'project'
         project.mkdir()
         (project / 'package.json').write_text(json.dumps({'devDependencies': {'@playwright/test': '1'}}), encoding='utf-8')
         selected = self.data('status', '--dry-run', '--project', str(project))
-        self.assertEqual(next(t for t in selected['tools'] if t['name'] == '@playwright/test')['status'], 'configured')
+        self.assertEqual(next(t for t in selected['tools'] if t['name'] == '@playwright/test')['status'], 'configured (package.json)')
+
+    def test_project_autodetection_for_status_and_doctor(self):
+        repo = self.home / 'repo'
+        frontend = repo / 'frontend'
+        frontend.mkdir(parents=True)
+        (repo / '.git').mkdir()
+        package = frontend / 'package.json'
+        package.write_text(json.dumps({'devDependencies': {'@playwright/test': '1', '@axe-core/playwright': '1'}}), encoding='utf-8')
+        for command in ('status', 'doctor'):
+            for cwd, root, paths, expected in (
+                (frontend, repo, ['frontend/package.json'], 'configured (frontend/package.json)'),
+                (self.home, None, [], 'project-level (no project detected)'),
+            ):
+                result = subprocess.run([sys.executable, str(SCRIPT), command, '--json', '--dry-run'], env=self.env, cwd=cwd, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1 if command == 'doctor' else 0)
+                self.assertEqual(result.stderr, '')
+                data = json.loads(result.stdout)
+                self.assertEqual(data['project_root'], str(root.resolve()) if root else None)
+                self.assertEqual(data['package_json_paths'], paths)
+                for name in ('@playwright/test', '@axe-core/playwright'):
+                    self.assertEqual(next(t for t in data['tools'] if t['name'] == name)['status'], expected)
+        package.unlink()
+        result = subprocess.run([sys.executable, str(SCRIPT), 'status', '--json', '--dry-run'], env=self.env, cwd=repo, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, '')
+        data = json.loads(result.stdout)
+        self.assertEqual(data['project_root'], str(repo.resolve()))
+        self.assertEqual(data['package_json_paths'], [])
+        for name in ('@playwright/test', '@axe-core/playwright'):
+            self.assertEqual(next(t for t in data['tools'] if t['name'] == name)['status'], 'not found in project')
+        self.assertEqual(set(repo.iterdir()), {repo / '.git', frontend})
 
     def test_mcp_keys_only_and_disabled_probes(self):
         p = self.home / '.pi/agent/mcp.json'
