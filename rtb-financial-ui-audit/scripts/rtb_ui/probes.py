@@ -21,14 +21,14 @@ def probe_mcp(cli, name, disabled=False, runner=subprocess.run):
     if not executable:
         return 'unknown'
     escaped = re.escape(name)
-    missing = re.compile(rf'(?:mcp\s+server\s+not\s+found\s*:\s*[\"\']?{escaped}|no\s+mcp\s+server\s+found\s+with\s+name\s*:\s*[\"\']?{escaped}|server\s+[\"\']?{escaped}[\"\']?\s+not\s+found)(?![\w-])', re.I)
+    missing = re.compile(rf'(?:mcp\s+server\s+not\s+found\s*:\s*[\"\']?{escaped}[\"\']?|no\s+mcp\s+server\s+found\s+with\s+name\s*:\s*[\"\']?{escaped}[\"\']?|server\s+[\"\']?{escaped}[\"\']?\s+not\s+found)\.?[ \t]*$', re.I | re.M)
     for _ in range(2 if cli == 'claude' else 1):
         try:
             result = runner([executable, 'mcp', 'get', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', timeout=15 if cli == 'claude' else 3, check=False)
             if result.returncode == 0:
                 return 'configured'
             message = (result.stdout or '') + '\n' + (result.stderr or '')
-            if (missing.search(message) if cli == 'claude' else any(line.strip().casefold() == f'mcp server not found: {name}'.casefold() for line in message.splitlines())):
+            if (missing.search(message) if cli == 'claude' else any(line.strip().casefold() in (f'mcp server not found: {name}'.casefold(), f'mcp server not found: {name}.'.casefold()) for line in message.splitlines())):
                 return 'not_configured'
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -79,9 +79,13 @@ def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
         if 'server_name' in tool:
             name = tool['server_name']
             claude_status = claude_config_status(home, name)
-            pi_dir = Path(os.environ['PI_CODING_AGENT_DIR']).expanduser() if os.environ.get('PI_CODING_AGENT_DIR') else home / '.pi/agent'
+            try:
+                pi_dir = Path(os.environ['PI_CODING_AGENT_DIR']).expanduser() if os.environ.get('PI_CODING_AGENT_DIR') else home / '.pi/agent'
+                pi_status = mcp_json_status(pi_dir / 'mcp.json', name)
+            except RuntimeError:
+                pi_status = 'unknown'
             item['agents'] = {'codex': probe_mcp('codex', name, disabled), 'claude-code': claude_status if claude_status is not None else probe_mcp('claude', name, disabled),
-                              'pi': mcp_json_status(pi_dir / 'mcp.json', name),
+                              'pi': pi_status,
                               'gentle-shell': mcp_json_status(home / '.gentle-shell/agent/mcp.json', name)}
         else:
             if project_root is None:

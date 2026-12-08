@@ -36,6 +36,39 @@ class StateHashingTests(unittest.TestCase):
         self.assertNotIn('short', text)
         self.assertNotIn('user:pass', text)
 
+    def test_state_preserves_colliding_redacted_keys(self):
+        urls = {'https://first:secret1@example.com/x': 1,
+                'https://second:secret2@example.com/x': 2,
+                'https://third:secret3@example.com/x': 3}
+        state.write_state(self.root, {'urls': urls})
+        text = (self.root / 'state.json').read_text(encoding='utf-8')
+        self.assertEqual(json.loads(text)['urls'], {
+            'https://[REDACTED]@example.com/x': 1,
+            'https://[REDACTED]@example.com/x #2': 2,
+            'https://[REDACTED]@example.com/x #3': 3,
+        })
+        for secret in ('first', 'second', 'third', 'secret1', 'secret2', 'secret3'):
+            self.assertNotIn(secret, text)
+
+    def test_redacted_suffix_does_not_displace_original_key(self):
+        base = 'https://[REDACTED]@example.com/x'
+        state.write_state(self.root, {'urls': {
+            'https://first:secret1@example.com/x': 1,
+            'https://second:secret2@example.com/x': 2,
+            base + ' #2': 3,
+        }})
+        text = (self.root / 'state.json').read_text(encoding='utf-8')
+        self.assertEqual(json.loads(text)['urls'], {base: 1, base + ' #3': 2, base + ' #2': 3})
+        for secret in ('first', 'second', 'secret1', 'secret2'):
+            self.assertNotIn(secret, text)
+
+    def test_state_userinfo_respects_authority_boundaries(self):
+        urls = ['https://example.com?contact=a@b.com',
+                'https://example.com#contact=a@b.com', 'https://user:pw@example.com/x']
+        state.write_state(self.root, {'urls': urls})
+        self.assertEqual(json.loads((self.root / 'state.json').read_text(encoding='utf-8'))['urls'],
+                         [urls[0], urls[1], 'https://[REDACTED]@example.com/x'])
+
     def test_credential_keys_mask_all_value_types(self):
         values = {'password': 'x', 'TOKEN': 1, 'secret': {'nested': 'x'}, 'auth': False,
                   'access_token': 'a', 'api_key': 'b', 'key': ['c'], 'commit': 'abc'}

@@ -180,7 +180,8 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = module.main(['rollback', '--json', 'design-review'])
         self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (0, '', 'restored'))
-        self.assertTrue(os.path.isjunction(link) or link.is_symlink())
+        from rtb_ui.install import is_junction
+        self.assertTrue(is_junction(link) or link.is_symlink())
         self.assertEqual(link.resolve(), self.skill.resolve())
         self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
         self.assertEqual((stale / 'sentinel.txt').read_text(encoding='utf-8'), 'untouched')

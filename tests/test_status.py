@@ -72,6 +72,8 @@ class StatusTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         cases = ((0, '', 'configured'), (1, 'MCP server not found: demo', 'not_configured'),
+                 (1, 'MCP server not found: demo.  ', 'not_configured'),
+                 (1, 'MCP server not found: demo.extra', 'unknown'),
                  (1, 'error: unrecognized subcommand', 'unknown'), (1, 'failed to read config', 'unknown'))
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch('rtb_ui.probes.shutil.which', return_value='fake-cli'):
             for code, message, expected in cases:
@@ -102,16 +104,32 @@ class StatusTests(unittest.TestCase):
             config.write_text('{invalid', encoding='utf-8')
             self.assertEqual(tool_status(manifest, self.home, False)[0]['agents']['claude-code'], 'unknown')
 
+    def test_invalid_pi_override_is_unknown(self):
+        from rtb_ui.probes import tool_status
+        manifest = {'tools': [{'name': 'demo', 'required': True, 'server_name': 'demo'}]}
+        with mock.patch.dict(os.environ, {'PI_CODING_AGENT_DIR': '~missing-account'}, clear=True), \
+             mock.patch('pathlib.Path.expanduser', side_effect=RuntimeError('unknown user')), \
+             mock.patch('rtb_ui.probes.probe_mcp', return_value='unknown'):
+            self.assertEqual(tool_status(manifest, self.home, False)[0]['agents']['pi'], 'unknown')
+
     def test_claude_cli_missing_variants_and_retry(self):
         spec = importlib.util.spec_from_file_location('mcp_retry_test', SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch('rtb_ui.probes.shutil.which', return_value='fake-cli'):
-            for message in ('MCP server not found: demo', 'Error: No MCP server found with name: DEMO', 'Server demo not found.'):
+            for message in ('MCP server not found: demo', 'MCP server not found: demo.  ',
+                            'Error: No MCP server found with name: DEMO',
+                            'No MCP server found with name: demo. \t', 'Server demo not found.'):
                 with self.subTest(message=message):
                     runner = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', message))
                     self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'not_configured')
                     self.assertEqual(runner.call_count, 1)
+            for message in ('MCP server not found: demo.extra', 'MCP server not found: demo..',
+                            'No MCP server found with name: demo/other',
+                            'No MCP server found with name: demo.extra', 'Server demo.extra not found'):
+                runner = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', message))
+                self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'unknown')
+                self.assertEqual(runner.call_count, 2)
             runner = mock.Mock(side_effect=[subprocess.TimeoutExpired('fake', 15), subprocess.CompletedProcess([], 0, '', '')])
             self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'configured')
             self.assertEqual(runner.call_count, 2)
