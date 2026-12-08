@@ -371,6 +371,16 @@ def parse_manager_check(output):
     return sources, updates
 
 
+def trusted_manager_results(result):
+    if result is None or result.returncode not in (0, 1):
+        return set(), set()
+    sources, updates = parse_manager_check(result.stdout)
+    signal = updates or re.search(r'(?im)^\s*(?:\d+\s+skill\(s\) can be updated\b|.*\bup[ -]to[ -]date\b)', result.stdout)
+    if not signal or re.search(r'(?im)^\s*(?:fatal|error)\b', result.stderr):
+        return set(), set()
+    return sources, updates
+
+
 def manager_check():
     executable = shutil.which('npx')
     if not executable:
@@ -408,7 +418,7 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
     inventory = collect(dry_run=True, no_probes=True)
     installed = {dep['name']: dep for dep in inventory['deps']}
     manager_result = manager_check() if use_manager and not offline else None
-    checked_sources, updates = parse_manager_check(manager_result.stdout) if manager_result is not None and manager_result.returncode in (0, 1) else (set(), set())
+    checked_sources, updates = trusted_manager_results(manager_result)
     checked_sources = {source.lower() for source in checked_sources}
     trees = {}
     entries = []
@@ -899,9 +909,7 @@ def update_all(dry_run=False, offline=False, force=False):
         manifest = read_json(MANIFEST, {})
         lock = read_lock(home)
         manager_result = None if dry_run else manager_check()
-        checked_sources, updates = (parse_manager_check(manager_result.stdout)
-                                    if manager_result is not None and manager_result.returncode in (0, 1)
-                                    else (set(), set()))
+        checked_sources, updates = trusted_manager_results(manager_result)
         checked_sources = {source.lower() for source in checked_sources}
         state = read_json(state_dir / 'state.json', {})
         baselines = state.setdefault('baselines', {})
@@ -940,9 +948,26 @@ def update_all(dry_run=False, offline=False, force=False):
             result.update(status='needs_authorization', message='Unsafe installed dependencies prevent the global update.', unsafe=unsafe)
             return 1, result
         tracked = [(name, entry) for name, entry in lock.items() if entry.get('sourceType') in (None, 'github')]
-        if tracked and checked_sources and all(isinstance(entry.get('source'), str) and entry['source'].lower() in checked_sources for _, entry in tracked) and not any(name in updates for name, _ in tracked):
-            result.update(status='skipped', message='Nothing to update.', backups=[])
-            return 0, result
+        if not dry_run and tracked:
+            trees = {}
+            def current(name, entry):
+                source = entry.get('source')
+                if isinstance(source, str) and source.lower() in checked_sources:
+                    return name not in updates
+                path, old = entry.get('skillPath'), entry.get('skillFolderHash')
+                if not isinstance(source, str) or not isinstance(path, str) or not old:
+                    return False
+                if source not in trees:
+                    try:
+                        trees[source] = fetch_tree(source)
+                    except (OSError, ValueError, TypeError):
+                        trees[source] = None
+                tree = trees[source]
+                folder = str(PurePosixPath(path).parent)
+                return bool(tree and any(node.get('type') == 'tree' and node.get('path') == folder and node.get('sha') == old for node in tree.get('tree', [])))
+            if all(current(name, entry) for name, entry in tracked):
+                result.update(status='skipped', message='Nothing to update.', backups=[])
+                return 0, result
         if dry_run:
             result.update(status='planned', message='Global update planned.', skills=[{'name': dep['name'], 'status': 'planned' if dep['name'] in tracked_baselines else 'no_baseline (backup planned)'} for dep, _, _ in targets])
             return 0, result

@@ -46,6 +46,9 @@ class CheckTests(unittest.TestCase):
         manager = mock.patch.object(module, 'manager_check', return_value=None, create=True)
         manager.start()
         self.addCleanup(manager.stop)
+        fetch = mock.patch.object(module, 'fetch_tree', side_effect=OSError('fake offline'))
+        fetch.start()
+        self.addCleanup(fetch.stop)
         lock = self.home / '.agents/.skill-lock.json'
         lock.parent.mkdir(parents=True)
         lock.write_text(json.dumps({'skills': {
@@ -128,6 +131,16 @@ sys.exit(m.main(sys.argv[2:]))
             self.assertEqual((dep['update_status'], dep['check_method']), ('up_to_date', 'github'))
         result = self.run_check('--offline', '--dry-run')
         self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['check_method'], 'offline')
+
+    def test_manager_header_and_fatal_fall_back_to_github(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}
+        for code, output, error in ((1, 'Checking skills from source: owner/repo\n', 'fatal: repository unavailable'),
+                                    (0, 'Checking skills from source: owner/repo\n', ''),
+                                    (0, 'Checking skills from source: owner/repo\n↑ visualization has an update\n', 'error: failed')):
+            with self.subTest(code=code, error=error), mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], code, output, error)), mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+                item = next(d for d in self.run_check('--dry-run')['deps'] if d['name'] == 'visualization')
+                self.assertEqual((item['check_method'], item['update_status']), ('github', 'update_available'))
+                fetch.assert_called()
 
     def test_failed_manager_check_does_not_trust_source_header(self):
         result = subprocess.CompletedProcess([], 2, 'Checking skills from source: owner/repo\n', 'fatal')
@@ -803,10 +816,21 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(data['status'], 'updated')
             self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'Updated\n')
 
+    def test_update_all_unsupported_check_fallback_current_is_noop(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'old'}]}
+        output, error = io.StringIO(), io.StringIO()
+        result = subprocess.CompletedProcess([], 1, 'unsupported command', '')
+        with mock.patch.object(module, 'manager_check', return_value=result), mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch, mock.patch.object(module, 'run_command') as run, contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            code = module.main(['update-all', '--json'])
+        self.assertEqual((code, error.getvalue(), json.loads(output.getvalue())['status']), (0, '', 'skipped'))
+        fetch.assert_called()
+        run.assert_not_called()
+        self.assertFalse((self.home / 'state/backups').exists())
+
     def test_update_all_second_run_is_noop_when_manager_reports_current(self):
         sources = 'Checking skills from source: nexu-io/open-design\nChecking skills from source: owner/repo\n'
         checks = [subprocess.CompletedProcess([], 1, sources + '↑ design-review has an update\n', ''),
-                  subprocess.CompletedProcess([], 0, sources, '')]
+                  subprocess.CompletedProcess([], 0, sources + 'All skills are up to date\n', '')]
         def execute():
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
