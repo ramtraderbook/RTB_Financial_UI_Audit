@@ -87,12 +87,12 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
         lock_digest = None
     strategy = 'manager' if use_manager else 'github'
     if (max_age is not None and not offline and isinstance(cached, dict)
-            and cached.get('lock_digest') == lock_digest and state.get('last_check_strategy') == strategy
+            and cached.get('lock_digest') == lock_digest and state.get('last_check_strategy', cached.get('strategy')) == strategy
             and not cached.get('offline')):
         try:
             age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
             if 0 <= age <= max_age * 60:
-                return {**{key: value for key, value in cached.items() if key != 'strategy'}, 'manager_exit_code': None, 'reused': True}
+                return {**cached, 'strategy': strategy, 'manager_exit_code': None, 'reused': True}
         except (KeyError, TypeError, ValueError):
             pass
     manifest = read_json(manifest_path, {})
@@ -143,13 +143,16 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
     result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
               'manager_exit_code': manager_result.returncode if manager_result is not None else None,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
-              'reused': False}
+              'reused': False, 'strategy': strategy}
     if save_cache and not dry_run:
         if unavailable:
             if 'last_check' in state:
                 state.pop('last_check')
                 state.pop('last_check_strategy', None)
-                write_state(state_dir, state)
+                try:
+                    write_state(state_dir, state)
+                except OSError:
+                    pass
         else:
             state['last_check'] = result
             state['last_check_strategy'] = strategy

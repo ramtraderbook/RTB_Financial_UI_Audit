@@ -32,6 +32,20 @@ class StateHashingTests(unittest.TestCase):
             self.assertEqual(result[key], '[REDACTED]', key)
         self.assertEqual(result['commit'], 'abc')
 
+    def test_write_replaces_outside_symlink(self):
+        outside = self.root.parent / (self.root.name + '-outside.json')
+        outside.write_text('{"original": true}', encoding='utf-8')
+        self.addCleanup(outside.unlink, missing_ok=True)
+        link = self.root / 'state.json'
+        try:
+            os.symlink(outside, link)
+        except OSError as exc:
+            self.skipTest(f'symlink unavailable: {exc}')
+        state.write_state(self.root, {'new': 'value'})
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(json.loads(outside.read_text(encoding='utf-8')), {'original': True})
+        self.assertEqual(json.loads(link.read_text(encoding='utf-8')), {'new': 'value'})
+
     def test_write_preserves_state_symlink_and_updates_target(self):
         target = self.root / 'shared.json'
         target.write_text('{}', encoding='utf-8')

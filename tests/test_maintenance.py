@@ -29,8 +29,8 @@ class CheckTests(CheckFixture, unittest.TestCase):
         self.assertFalse(fresh['reused'])
         self.assertTrue(reused['reused'])
         for result in (dry, fresh, reused):
-            self.assertNotIn('strategy', result)
-            self.assertEqual(set(result), {'timestamp', 'deps', 'offline', 'lock_digest', 'manager_exit_code', 'message', 'reused'})
+            self.assertEqual(result['strategy'], 'manager')
+            self.assertEqual(set(result), {'timestamp', 'deps', 'offline', 'lock_digest', 'manager_exit_code', 'message', 'reused', 'strategy'})
 
     def test_failed_refresh_invalidates_previous_success(self):
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
@@ -43,6 +43,33 @@ class CheckTests(CheckFixture, unittest.TestCase):
             self.assertFalse(retried['reused'])
             self.assertFalse(retried['offline'])
             self.assertEqual(fetch.call_count, 3)
+
+    def test_failed_eviction_write_returns_offline_result(self):
+        from rtb_ui import check
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
+        with mock.patch.object(module, 'fetch_tree', return_value=tree):
+            self.run_check('--save-cache')
+        state = self.home / 'state/state.json'
+        before = state.read_bytes()
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(check, 'write_state', side_effect=PermissionError('denied')):
+            result = self.run_check('--save-cache')
+        self.assertTrue(result['offline'])
+        self.assertFalse(result['reused'])
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_legacy_cache_strategy_is_reused(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
+        with mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+            self.run_check('--save-cache')
+            path = self.home / 'state/state.json'
+            data = json.loads(path.read_text(encoding='utf-8'))
+            data.pop('last_check_strategy')
+            data['last_check']['strategy'] = 'manager'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = self.run_check('--max-age', '10')
+        self.assertTrue(result['reused'])
+        self.assertEqual(result['strategy'], 'manager')
+        self.assertEqual(fetch.call_count, 1)
 
     def test_failed_refresh_without_prior_cache_does_not_create_state(self):
         state = self.home / 'state/state.json'

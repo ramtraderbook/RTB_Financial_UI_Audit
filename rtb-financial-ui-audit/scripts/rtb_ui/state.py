@@ -28,7 +28,10 @@ def write_state(state_dir, state):
         return value
 
     payload = json.dumps(redact(state), indent=2, sort_keys=True) + '\n'
-    destination = (state_dir / 'state.json').resolve()
+    destination = state_dir / 'state.json'
+    target = destination.resolve()
+    if target.is_relative_to(state_dir.resolve()) and os.access(target.parent, os.W_OK):
+        destination = target
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.parent, delete=False) as stream:

@@ -22,7 +22,8 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
         with mock.patch.object(Path, 'write_text', partial_write), mock.patch.object(Path, 'write_bytes', deny_repair), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = module.main(['rollback', '--json', 'design-review'])
         self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['message']),
-                         (1, '', 'Rollback and recovery failed; could not restore: ' + str(lock)))
+                         (1, '', 'Rollback and recovery failed.'))
+        self.assertIn(str(lock), json.loads(out.getvalue())['recovery_errors'])
         self.assertEqual(lock.read_text(encoding='utf-8'), 'partial')
         self.assertFalse(self.skill.exists())
 
@@ -75,7 +76,8 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
             code = module.main(['rollback', '--json', 'design-review'])
         result = json.loads(out.getvalue())
         self.assertEqual((code, err.getvalue(), result['status']), (1, '', 'failed'))
-        self.assertIn(str(lock), result['message'])
+        self.assertEqual(result['message'], 'Rollback and recovery failed.')
+        self.assertIn(str(lock), result['recovery_errors'])
         self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'updated\n')
         self.assertEqual((self.home / 'state/state.json').read_bytes(), expected_state)
 

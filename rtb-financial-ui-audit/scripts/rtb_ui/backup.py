@@ -337,7 +337,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
             except (OSError, ValueError):
                 recovery_errors.append('skill files')
             if recovery_errors:
-                return 1, {'message': 'Rollback and recovery failed; could not restore: ' + ', '.join(recovery_errors), 'status': 'failed'}
+                return 1, {'message': 'Rollback and recovery failed.', 'status': 'failed', 'recovery_errors': recovery_errors}
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         append_log(state_dir, name, 'restored', stamp)
