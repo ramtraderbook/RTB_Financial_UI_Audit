@@ -103,14 +103,22 @@ def refresh_owned_shim(path, content, existing, info, home):
     backup = backup_shim(path, existing, home)
     marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
     fd = verified_shim_fd(path, info)
+    temp_path = None
     try:
-        with marker.open('x', encoding='utf-8') as journal:
-            json.dump({'shim': str(path), 'backup': str(backup)}, journal)
+        temp_fd, temp_name = tempfile.mkstemp(dir=marker.parent, prefix='shim-recovery-')
+        temp_path = Path(temp_name)
+        with os.fdopen(temp_fd, 'w', encoding='utf-8') as journal:
+            json.dump({'shim': str(path), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino,
+                       'st_size': info.st_size, 'st_mtime_ns': info.st_mtime_ns}, journal)
             journal.flush()
             os.fsync(journal.fileno())
+        os.replace(temp_path, marker)
     except BaseException:
         os.close(fd)
         raise
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
     try:
         try:
             write_fd(fd, content)
@@ -151,19 +159,46 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
     failed = False
     marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
     restored = None
+    replaced = None
     if not uninstall and marker.exists():
         try:
-            journal = json.loads(marker.read_text(encoding='utf-8'))
+            try:
+                journal = json.loads(marker.read_text(encoding='utf-8'))
+                if not isinstance(journal, dict): raise ValueError('invalid journal')
+            except (ValueError, UnicodeError):
+                safe = all((not p.exists() and not p.is_symlink()) or (p.is_file() and not p.is_symlink() and shim_owned(p.read_bytes(), canonical / 'scripts' / ('rtb-ui-update.cmd' if p.suffix == '.cmd' else 'rtb-ui-update.sh'))) for p in shims)
+                if not safe:
+                    raise ValueError(f'unparseable shim recovery journal: {marker}')
+                if not dry_run:
+                    marker.unlink()
+                journal = None
+            if journal is None:
+                raise StopIteration
             path = Path(journal['shim'])
             backup = Path(journal['backup'])
             if path not in shims or backup.name != path.name or not backup.resolve().is_relative_to((marker.parent / 'backups/shims').resolve()):
                 raise ValueError('invalid shim recovery paths')
             target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
+            if not path.exists() and not path.is_symlink():
+                if not dry_run:
+                    marker.unlink()
+                raise StopIteration
+            if ('st_dev' not in journal or 'st_ino' not in journal) and not path.is_symlink() and shim_owned(path.read_bytes(), target):
+                if not dry_run:
+                    marker.unlink()
+                raise StopIteration
             data = backup.read_bytes()
             if not shim_owned(data, target):
                 raise ValueError('invalid shim recovery backup')
             info = path.lstat()
             current = path.read_bytes()
+            if not shim_owned(current, target) and ('st_dev' not in journal or 'st_ino' not in journal):
+                raise ValueError(f'shim recovery journal lacks identity: {marker}')
+            if 'st_dev' in journal and 'st_ino' in journal and (info.st_dev, info.st_ino) != (journal['st_dev'], journal['st_ino']):
+                if not force:
+                    raise ValueError(f'shim was replaced by someone else: {path}')
+                replaced = path
+                raise StopIteration
             if dry_run:
                 actions.append({'path': str(path), 'status': 'planned', 'reason': 'pending shim recovery'})
                 restored = path
@@ -171,12 +206,17 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 if not shim_owned(current, target):
                     fd = verified_shim_fd(path, info)
                     try:
+                        current_info = os.fstat(fd)
+                        if (current_info.st_dev, current_info.st_ino) != (journal['st_dev'], journal['st_ino']):
+                            raise OSError('shim was replaced by someone else')
                         write_fd(fd, data)
                     finally:
                         os.close(fd)
                     actions.append({'path': str(path), 'status': 'restored', 'backup': str(backup)})
                     restored = path
                 marker.unlink()
+        except StopIteration:
+            pass
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return 1, {'actions': [{'path': str(marker), 'status': 'failed', 'reason': str(exc)}], 'warning': '', 'registry_refresh': 'not run', 'message': 'Shim recovery failed.'}
     for path in links:
@@ -212,10 +252,10 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             info = path.lstat() if exists and not link else None
             existing = path.read_bytes() if info is not None and stat.S_ISREG(info.st_mode) else None
             target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
-            ours = existing is not None and shim_owned(existing, target)
+            ours = existing is not None and shim_owned(existing, target) and path != replaced
             if uninstall:
                 status = 'planned' if ours and dry_run else 'removed' if ours else 'unchanged'
-            elif existing == content:
+            elif existing == content and path != replaced:
                 status = 'unchanged'
             elif exists and (existing is None or (not ours and not force)):
                 status = 'conflict'; failed = True
@@ -224,11 +264,19 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             actions.append({'path': str(path), 'status': status})
             if status == 'removed':
                 path.unlink()
+                if marker.exists():
+                    try:
+                        if json.loads(marker.read_text(encoding='utf-8')).get('shim') == str(path):
+                            marker.unlink()
+                    except (ValueError, TypeError, UnicodeError):
+                        pass
             elif status in ('created', 'updated'):
                 if exists and not ours:
                     backup = backup_shim(path, existing, home)
                     shutil.copystat(path, backup)
                     actions[-1]['backup'] = str(backup)
+                    if path == replaced:
+                        marker.unlink()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = None
                 try:

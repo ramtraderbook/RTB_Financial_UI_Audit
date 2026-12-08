@@ -205,7 +205,8 @@ class InstallTests(unittest.TestCase):
         backup.parent.mkdir(parents=True)
         backup.write_bytes(original)
         marker = self.home / 'state/shim-recovery.json'
-        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}), encoding='utf-8')
+        info = shim.stat()
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino}), encoding='utf-8')
         self.prepare_cmd_shim()
         code, result = self.run_cli('doctor', '--dry-run')
         self.assertEqual(code, 1)
@@ -217,6 +218,76 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue(any(a['path'] == str(shim) and a['status'] == 'restored' for a in result['actions']))
 
+    def test_journal_recovery_safety(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        self.assertEqual(self.run_cli('install')[0], 0)
+        original = shim.read_bytes()
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('')
+        shim.write_bytes(b'foreign')
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertIn(str(marker), result['actions'][0]['reason'])
+        self.assertEqual(shim.read_bytes(), b'foreign')
+        self.assertTrue(marker.exists())
+        shim.write_bytes(original)
+        self.assertEqual(self.run_cli('install')[0], 0)
+        self.assertFalse(marker.exists())
+        backup = marker.parent / 'backups/shims/fixture/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        info = shim.stat()
+        journal = {'shim': str(shim), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino}
+        replacement = shim.parent / 'replacement'
+        replacement.write_bytes(b'foreign')
+        os.replace(replacement, shim)
+        marker.write_text(json.dumps(journal))
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertIn('replaced', str(result))
+        self.assertEqual(shim.read_bytes(), b'foreign')
+        self.assertTrue(marker.exists())
+        code, result = self.run_cli('install', '--force')
+        self.assertEqual(code, 0, result)
+        self.assertIn(b'foreign', [p.read_bytes() for p in (marker.parent / 'backups/shims').glob('*/rtb-ui-update')])
+        self.assertFalse(marker.exists())
+        journal.pop('st_dev'); journal.pop('st_ino')
+        shim.write_bytes(b'partial')
+        marker.write_text(json.dumps(journal))
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertIn(str(marker), result['actions'][0]['reason'])
+        self.assertEqual(shim.read_bytes(), b'partial')
+        self.assertTrue(marker.exists())
+        shim.unlink()
+        self.assertEqual(self.run_cli('install')[0], 0)
+        self.assertFalse(marker.exists())
+        marker.write_text(json.dumps(journal))
+        self.assertEqual(self.run_cli('uninstall')[0], 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.run_cli('install')[0], 0)
+
+    def test_journal_publication_failure_preserves_shim(self):
+        from rtb_ui import install
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        self.prepare_cmd_shim()
+        replace = os.replace
+        def fail_journal(source, destination):
+            if Path(destination).name == 'shim-recovery.json':
+                self.assertTrue(Path(source).read_bytes())
+                self.assertFalse(Path(destination).exists())
+                raise PermissionError('journal publish denied')
+            return replace(source, destination)
+        with mock.patch.object(install.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('bin denied')), mock.patch.object(install.os, 'replace', side_effect=fail_journal):
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertFalse((self.home / 'state/shim-recovery.json').exists())
+
     def test_owned_shim_replace_permission_fallback(self):
         from rtb_ui import install
         shim = self.home / 'bin/rtb-ui-update'
@@ -224,7 +295,12 @@ class InstallTests(unittest.TestCase):
         original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
         shim.write_bytes(original)
         self.prepare_cmd_shim()
-        with mock.patch.object(install.os, 'replace', side_effect=PermissionError('replace denied')):
+        replace = os.replace
+        def deny_shim(source, destination):
+            if Path(destination) == shim:
+                raise PermissionError('replace denied')
+            return replace(source, destination)
+        with mock.patch.object(install.os, 'replace', side_effect=deny_shim):
             code, result = self.run_cli('install')
         self.assertEqual(code, 0, result)
         self.assertEqual(shim.read_bytes(), install.shell_shim(SCRIPT.parent / 'rtb-ui-update.sh').encode())
