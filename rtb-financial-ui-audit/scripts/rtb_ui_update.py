@@ -14,56 +14,18 @@ import subprocess
 import sys
 import urllib.request
 
-MANIFEST = Path(__file__).resolve().parent.parent / 'manifest' / 'dependencies.json'
-AGENT_CLI = {'codex': 'codex', 'claude-code': 'claude', 'pi': 'pi', 'gentle-shell': 'gentle-shell'}
+# Path-based imports (including importlib-loaded tests) need the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from rtb_ui.paths import AGENT_CLI, MANIFEST, expand_path, read_lock, same_real_path, user_home
+from rtb_ui.hashing import QUERY_SECRET_PATTERN, SECRET_PATTERN, content_hash, excluded_entry, redact_lock_entry
+from rtb_ui.state import append_log, process_alive, read_json, record_baseline, write_state
+from rtb_ui.state import maintenance_lock as _maintenance_lock
 
 
-def user_home():
-    return Path(os.environ.get('RTB_UI_AUDIT_USER_HOME') or Path.home())
-
-
-def expand_path(template, home):
-    if template.startswith('~/'):
-        return str(home / template[2:])
-    if template.startswith('$PI_CODING_AGENT_DIR/'):
-        root = os.environ.get('PI_CODING_AGENT_DIR')
-        return str(Path(root) / template.split('/', 1)[1]) if root else ''
-    return template
-
-
-def read_json(path, default):
-    try:
-        with path.open(encoding='utf-8') as stream:
-            return json.load(stream)
-    except (OSError, ValueError):
-        return default
-
-
-def read_lock(home):
-    return read_json(home / '.agents' / '.skill-lock.json', {}).get('skills', {})
-
-
-def excluded_entry(path):
-    name = path.name.lower()
-    return (path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
-            or name == '.git' or name == 'auth.json' or name == '.env'
-            or name.startswith('.env.') or name.endswith(('.pem', '.key', '.p12', '.pfx')))
-
-
-def content_hash(path):
-    """Hash framed paths and bytes; exclude .git, credential-like files and symlinked files."""
-    digest = hashlib.sha256()
-    for root, dirs, files in os.walk(path, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not excluded_entry(Path(root) / d))
-        for name in sorted(files):
-            file = Path(root) / name
-            if excluded_entry(file):
-                continue
-            rel = file.relative_to(path).as_posix().encode('utf-8')
-            data = file.read_bytes()
-            digest.update(len(rel).to_bytes(8, 'big')); digest.update(rel)
-            digest.update(len(data).to_bytes(8, 'big')); digest.update(data)
-    return digest.hexdigest()
+def maintenance_lock(state_dir):
+    # Keep process_alive patchable on the entrypoint for existing callers.
+    return _maintenance_lock(state_dir, alive=process_alive)
 
 
 def frontmatter(path, name, aliases):
@@ -244,16 +206,6 @@ def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
                         item['status'] = f'configured ({installed.relative_to(project_root).as_posix()})'
         tools.append(item)
     return tools
-
-
-def write_state(state_dir, state):
-    state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / 'state.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(state, indent=2, sort_keys=True)) + '\n', encoding='utf-8')
-
-
-def record_baseline(state, name, digest):
-    state.setdefault('baselines', {})[name] = digest
-    state.setdefault('tracked_baselines', {})[name] = digest
 
 
 def collect(dry_run=False, project=None, no_probes=False):
@@ -476,12 +428,6 @@ class CommandResult(int):
         return value
 
 
-QUERY_SECRET_PATTERN = re.compile(r'(?i)([?&](?:auth|token|access_token|key|sig|password)=)[^&#\s"\']*')
-
-
-SECRET_PATTERN = re.compile(r'(?i)bearer\s+\S+|(?:key|token|password)\s*=\s*\S+|(?:ghp_|gho_|github_pat_|sk-)[A-Za-z0-9_\-]+|[A-Za-z0-9_+/=-]{20,}')
-
-
 def run_command(command):
     """Capture manager warnings without exposing unredacted output."""
     executable = shutil.which(command[0])
@@ -499,105 +445,6 @@ def run_command(command):
             markers.update(m.lower() for m in matches)
             lines.append(secret.sub('[REDACTED]', QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', line))[:200])
     return CommandResult(result.returncode, lines, sorted(markers))
-
-
-def process_alive(pid):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return True
-    if os.name == 'nt':
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return ctypes.get_last_error() != 87
-        try:
-            code = wintypes.DWORD()
-            return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
-        finally:
-            kernel.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-
-
-def maintenance_lock(state_dir):
-    state_dir.mkdir(parents=True, exist_ok=True)
-    path = state_dir / 'lock'
-
-    def create():
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            return None
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump({'pid': os.getpid(), 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}, stream)
-        return path
-
-    acquired = create()
-    if acquired:
-        return acquired
-    try:
-        if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
-            return None
-    except FileNotFoundError:
-        return create()
-    guard = state_dir / 'lock.reclaim'
-    fd = os.open(guard, os.O_CREAT | os.O_RDWR, 0o600)
-    locked = False
-    try:
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except OSError:
-            return None
-        try:
-            try:
-                if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
-                    return None
-                owner = read_json(path, {})
-                if not isinstance(owner, dict) or process_alive(owner.get('pid')):
-                    return None
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            return create()
-        finally:
-            if os.name != 'nt':
-                guard.unlink(missing_ok=True)
-    finally:
-        os.close(fd)
-        if locked and os.name == 'nt':
-            try:
-                guard.unlink(missing_ok=True)
-            except PermissionError:
-                pass
-
-
-def redact_lock_entry(value, key=''):
-    if isinstance(value, dict):
-        return {k: redact_lock_entry(v, k) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact_lock_entry(v) for v in value]
-    if isinstance(value, str):
-        value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
-        value = QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', value)
-        if key not in ('commit', 'skillFolderHash'):
-            value = SECRET_PATTERN.sub('[REDACTED]', value)
-    return value
 
 
 def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, save_lock=True):
@@ -676,13 +523,6 @@ def restore_backup(backup, target):
             shutil.move(str(path), str(quarantine / str(index)))
         if not path.exists() and not is_link:
             create_discovery_link(path, Path(link['target']))
-
-
-def append_log(state_dir, name, status, stamp):
-    log = state_dir / 'logs' / 'maintenance.log'
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open('a', encoding='utf-8') as stream:
-        stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': status}) + '\n')
 
 
 def create_discovery_link(path, target):
@@ -1114,10 +954,6 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         return 0, {'message': 'Backup restored.', 'status': 'restored', 'name': name, 'timestamp': chosen.name, 'backup': str(backup)}
     finally:
         lock_path.unlink(missing_ok=True)
-
-
-def same_real_path(first, second):
-    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
 
 
 def shim_owned(content, target):
