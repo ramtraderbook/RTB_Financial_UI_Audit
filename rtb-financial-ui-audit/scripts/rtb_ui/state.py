@@ -20,10 +20,12 @@ def write_state(state_dir, state):
     state_dir.mkdir(parents=True, exist_ok=True)
     def redact(value):
         if isinstance(value, dict):
-            return {key: redact(item) for key, item in value.items()}
+            return {redact(key) if isinstance(key, str) else key: redact(item)
+                    for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [redact(item) for item in value]
         if isinstance(value, str):
+            value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
             return STATE_QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', value)
         return value
 

@@ -24,6 +24,18 @@ class StateHashingTests(unittest.TestCase):
         self.assertEqual(result['other'], {'value': 'preserved'})
         self.assertNotIn('secret', text)
 
+    def test_state_redacts_url_keys_and_preserves_other_keys(self):
+        url = 'https://user:pass@example.com/path?token=short"secret&ok=yes'
+        state.write_state(self.root, {'nested': {url: 'value', 'ordinary': 'preserved'}})
+        text = (self.root / 'state.json').read_text(encoding='utf-8')
+        result = json.loads(text)
+        self.assertEqual(result, {'nested': {
+            'https://[REDACTED]@example.com/path?token=[REDACTED]&ok=yes': 'value',
+            'ordinary': 'preserved',
+        }})
+        self.assertNotIn('short', text)
+        self.assertNotIn('user:pass', text)
+
     def test_credential_keys_mask_all_value_types(self):
         values = {'password': 'x', 'TOKEN': 1, 'secret': {'nested': 'x'}, 'auth': False,
                   'access_token': 'a', 'api_key': 'b', 'key': ['c'], 'commit': 'abc'}
