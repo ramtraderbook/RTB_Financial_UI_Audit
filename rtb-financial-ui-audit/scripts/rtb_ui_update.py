@@ -23,6 +23,9 @@ from rtb_ui.state import append_log, process_alive, read_json, record_baseline, 
 from rtb_ui.state import maintenance_lock as _maintenance_lock
 from rtb_ui.probes import probe_mcp, mcp_json_status, project_inventory, tool_status
 from rtb_ui.resolver import frontmatter, agent_visibility, read_lock, resolve_dependency
+from rtb_ui.report import collect as _collect, diagnostics, fallback_warnings, render_report
+from rtb_ui.check import fetch_tree, manager_check, parse_manager_check, trusted_manager_results
+from rtb_ui.check import check_updates as _check_updates
 
 
 def maintenance_lock(state_dir):
@@ -31,215 +34,13 @@ def maintenance_lock(state_dir):
 
 
 def collect(dry_run=False, project=None, no_probes=False):
-    manifest = read_json(MANIFEST, {})
-    home = user_home()
-    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
-    state_path = state_dir / 'state.json'
-    state = read_json(state_path, {})
-    baselines = state.setdefault('baselines', {})
-    lock = read_lock(home)
-    deps = [resolve_dependency(dep, manifest, home, lock, baselines) for dep in manifest['dependencies']]
-    changed = False
-    for dep in deps:
-        if dep['hash'] and dep['name'] not in baselines:
-            baselines[dep['name']] = dep['hash']; changed = True
-    if not dry_run:
-        tracked = state.setdefault('tracked_baselines', {})
-        for dep in deps:
-            name, digest = dep['name'], dep['hash']
-            if (name in lock and name in tracked and digest and baselines.get(name) == digest
-                    and tracked[name] != digest and all(loc['hash'] == digest for loc in dep['locations'])):
-                record_baseline(state, name, digest); changed = True
-        for name in lock:
-            if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..') or name in tracked:
-                continue
-            visibility = agent_visibility(name, [], manifest, home)
-            locations = [path for agent in visibility.values() for path in agent['locations']]
-            if locations:
-                try:
-                    tracked[name] = content_hash(Path(locations[0]))
-                    changed = True
-                except OSError:
-                    pass
-        if changed:
-            write_state(state_dir, state)
-    self_dep = manifest['self']
-    disabled = no_probes or 'RTB_UI_AUDIT_USER_HOME' in os.environ or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
-    project_root, package_paths = project_inventory(project)
-    return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
-            'project_root': str(project_root) if project_root else None,
-            'package_json_paths': [p.relative_to(project_root).as_posix() for p in package_paths],
-            'tools': tool_status(manifest, home, disabled, project_root, package_paths),
-            'self': {'name': self_dep['name'], 'agents': agent_visibility(self_dep['name'], self_dep.get('aliases', []), manifest, home)},
-            'probes_disabled': disabled,
-            'runtime': {name: bool(shutil.which(name)) for name in ('python', 'node', 'npx', 'git')}}
-
-
-def diagnostics(data):
-    result = []
-    for dep in data['deps']:
-        for issue in dep['issues']:
-            result.append(f"{dep['name']}: {issue}; inspect the installed skill and resolve the issue")
-        for agent, visibility in dep['agents'].items():
-            for path in visibility['broken_links']:
-                result.append(f"{dep['name']}: {agent} broken link at {path}")
-            for path in visibility['locations']:
-                location = next((loc for loc in dep['locations'] if loc['path'] == path), None)
-                if location and location['issues']:
-                    result.append(f"{dep['name']}: {agent} sees {', '.join(location['issues'])} at {path}")
-                if location and location['hash'] and dep['hash'] and location['hash'] != dep['hash']:
-                    result.append(f"{dep['name']}: {agent} sees divergent copy at {path}")
-    for agent, visibility in data['self']['agents'].items():
-        for path in visibility['broken_links']:
-            result.append(f"self: {agent} broken link at {path}")
-        if visibility['cli_available'] and not visibility['visible']:
-            result.append(f"self: missing {agent} discovery link; install the skill")
-    for tool in data['tools']:
-        if 'agents' in tool and tool['name'] != 'playwright':
-            for agent, status in tool['agents'].items():
-                fallback = next((t for t in data['tools'] if t['name'] == 'playwright'), {}).get('agents', {}).get(agent) == 'configured' or any(t['name'] == '@playwright/test' and t.get('status', '').startswith('configured (') for t in data['tools'])
-                if status != 'configured' and not fallback and not (status == 'unknown (probes disabled)' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
-                    result.append(f"{tool['name']}: {agent} MCP {status}; verify configuration")
-    for name, available in data['runtime'].items():
-        if not available:
-            result.append(f'{name} unavailable on PATH; install or configure it')
-    return result
-
-
-def fallback_warnings(data):
-    tools = {tool['name']: tool for tool in data['tools']}
-    chrome = tools.get('chrome-devtools-mcp', {}).get('agents', {})
-    playwright = tools.get('playwright', {}).get('agents', {})
-    project = tools.get('@playwright/test', {}).get('status', '').startswith('configured (')
-    return [f'chrome-devtools-mcp: {agent} MCP {status}; Playwright fallback available'
-            for agent, status in chrome.items()
-            if status == 'not_configured' and (playwright.get(agent) == 'configured' or project)]
-
-
-def fetch_tree(source):
-    """Fetch one GitHub tree; callers can replace this function for tests."""
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', source):
-        raise ValueError('invalid GitHub source')
-    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'rtb-financial-ui-audit'}
-    token = os.environ.get('GITHUB_TOKEN')
-    if token:
-        headers['Authorization'] = 'Bearer ' + token
-    url = f'https://api.github.com/repos/{source}/git/trees/HEAD?recursive=1'
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as response:
-        result = json.load(response)
-    if not isinstance(result, dict) or result.get('truncated') or not isinstance(result.get('tree'), list):
-        raise ValueError('invalid or truncated tree')
-    return result
-
-
-def parse_manager_check(output):
-    """Extract checked repositories and explicitly reported skill updates."""
-    sources, updates = set(), set()
-    for line in output.splitlines():
-        source = re.fullmatch(r'\s*Checking skills from source: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*', line)
-        update = re.fullmatch(r'\s*↑\s+([^\s]+) has an update\s*', line)
-        if source:
-            sources.add(source.group(1))
-        if update:
-            updates.add(update.group(1))
-    return sources, updates
-
-
-def trusted_manager_results(result):
-    if result is None or result.returncode not in (0, 1):
-        return set(), set()
-    sources, updates = parse_manager_check(result.stdout)
-    signal = updates or re.search(r'(?im)^\s*(?:\d+\s+skill\(s\) can be updated\b|.*\bup[ -]to[ -]date\b)', result.stdout)
-    if not signal or re.search(r'(?im)^\s*(?:fatal|error)\b', result.stderr):
-        return set(), set()
-    return sources, updates
-
-
-def manager_check():
-    executable = shutil.which('npx')
-    if not executable:
-        return None
-    try:
-        result = subprocess.run([executable, 'skills@latest', 'check', '-g'], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
-                                timeout=180, check=False)
-        return result
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    return _collect(dry_run, project, no_probes, manifest_path=MANIFEST)
 
 
 def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, save_cache=True):
-    home = user_home()
-    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
-    state_path = state_dir / 'state.json'
-    state = read_json(state_path, {})
-    now = datetime.datetime.now(datetime.timezone.utc)
-    cached = state.get('last_check')
-    lock_path = home / '.agents' / '.skill-lock.json'
-    try:
-        lock_digest = hashlib.sha256(lock_path.read_bytes()).hexdigest()
-    except OSError:
-        lock_digest = None
-    if max_age is not None and not offline and isinstance(cached, dict) and cached.get('lock_digest') == lock_digest:
-        try:
-            age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
-            if 0 <= age <= max_age * 60:
-                return {'manager_exit_code': None, **cached, 'reused': True}
-        except (KeyError, TypeError, ValueError):
-            pass
-    manifest = read_json(MANIFEST, {})
-    lock = read_lock(home)
-    inventory = collect(dry_run=True, no_probes=True)
-    installed = {dep['name']: dep for dep in inventory['deps']}
-    manager_result = manager_check() if use_manager and not offline else None
-    checked_sources, updates = trusted_manager_results(manager_result)
-    checked_sources = {source.lower() for source in checked_sources}
-    trees = {}
-    entries = []
-    unavailable = bool(offline)
-    for dep in manifest['dependencies']:
-        name = dep['name']
-        item = {'name': name, 'resolved_path': installed[name]['resolved_path'],
-                'check_method': 'offline' if offline else 'github'}
-        if dep['install_method'] != 'skills-cli':
-            path = item['resolved_path']
-            parts = Path(path).parts if path else ()
-            try:
-                index = parts.index('node_modules')
-                item['installed_version'] = parts[index - 2]
-            except (ValueError, IndexError):
-                item['installed_version'] = None
-            item.update(update_status='not_managed', message='Updates come from gentle-shell/gentle-pi, not managed here')
-        else:
-            entry = lock.get(name, {})
-            source, skill_path, old_hash = entry.get('source'), entry.get('skillPath'), entry.get('skillFolderHash')
-            item['update_status'] = 'unknown'
-            if not offline and source and source.lower() in checked_sources:
-                item['check_method'] = 'manager'
-                item['update_status'] = 'update_available' if name in updates else 'up_to_date'
-            elif not offline and source and skill_path and old_hash:
-                if source not in trees:
-                    try:
-                        trees[source] = fetch_tree(source)
-                    except (OSError, ValueError, TypeError):
-                        trees[source] = None
-                tree = trees[source]
-                if tree is None:
-                    unavailable = True
-                else:
-                    folder = str(PurePosixPath(skill_path).parent)
-                    match = next((node for node in tree.get('tree', []) if node.get('type') == 'tree' and node.get('path') == folder), None)
-                    if match and match.get('sha'):
-                        item['update_status'] = 'up_to_date' if match['sha'] == old_hash else 'update_available'
-        entries.append(item)
-    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
-              'manager_exit_code': manager_result.returncode if manager_result is not None else None,
-              'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
-              'reused': False}
-    if save_cache and not dry_run and not offline:
-        state['last_check'] = result
-        write_state(state_dir, state)
-    return result
+    return _check_updates(dry_run, offline, max_age, use_manager, save_cache,
+                          manifest_path=MANIFEST, collect_fn=collect,
+                          manager_fn=manager_check, fetch_fn=fetch_tree)
 
 
 class CommandResult(int):
@@ -987,27 +788,7 @@ def main(argv=None):
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
     data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False) or getattr(args, 'offline', False))
-    if args.command == 'doctor':
-        data['diagnostics'] = diagnostics(data)
-        data['warnings'] = fallback_warnings(data)
-    if getattr(args, 'json', False):
-        print(json.dumps(data, indent=2))
-    else:
-        for dep in data['deps']:
-            count = sum(copy['identical'] for copy in dep['agent_copies'])
-            copies = f" ({count} identical agent {'copy' if count == 1 else 'copies'})" if count else ''
-            print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}{copies}")
-        for tool in data['tools']:
-            availability = tool.get('status') or ', '.join(f'{agent}={status}' for agent, status in tool['agents'].items())
-            print(f"{tool['name']:<28} {availability}")
-        visible = ', '.join(agent for agent, info in data['self']['agents'].items() if info['visible']) or 'none'
-        print(f"{data['self']['name']:<28} visible: {visible}")
-        if args.command == 'doctor':
-            for issue in data['diagnostics']:
-                print(' - ' + issue)
-            for warning in data['warnings']:
-                print(' warning: ' + warning)
-    return 1 if args.command == 'doctor' and data['diagnostics'] else 0
+    return render_report(data, args.command, getattr(args, 'json', False))
 
 
 if __name__ == '__main__':
