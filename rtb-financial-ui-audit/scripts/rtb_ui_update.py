@@ -348,7 +348,33 @@ def fetch_tree(source):
     return result
 
 
-def check_updates(dry_run=False, offline=False, max_age=None):
+def parse_manager_check(output):
+    """Extract checked repositories and explicitly reported skill updates."""
+    sources, updates = set(), set()
+    for line in output.splitlines():
+        source = re.fullmatch(r'\s*Checking skills from source: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*', line)
+        update = re.fullmatch(r'\s*↑\s+([^\s]+) has an update\s*', line)
+        if source:
+            sources.add(source.group(1))
+        if update:
+            updates.add(update.group(1))
+    return sources, updates
+
+
+def manager_check():
+    executable = shutil.which('npx')
+    if not executable:
+        return None
+    try:
+        result = subprocess.run([executable, 'skills@latest', 'check', '-g'], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
+                                timeout=180, check=False)
+        return result.stdout if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
     home = user_home()
     state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
     state_path = state_dir / 'state.json'
@@ -371,12 +397,16 @@ def check_updates(dry_run=False, offline=False, max_age=None):
     lock = read_lock(home)
     inventory = collect(dry_run=True, no_probes=True)
     installed = {dep['name']: dep for dep in inventory['deps']}
+    manager_output = manager_check() if use_manager and not offline else None
+    checked_sources, updates = parse_manager_check(manager_output) if manager_output is not None else (set(), set())
+    checked_sources = {source.lower() for source in checked_sources}
     trees = {}
     entries = []
     unavailable = bool(offline)
     for dep in manifest['dependencies']:
         name = dep['name']
-        item = {'name': name, 'resolved_path': installed[name]['resolved_path']}
+        item = {'name': name, 'resolved_path': installed[name]['resolved_path'],
+                'check_method': 'offline' if offline else 'github'}
         if dep['install_method'] != 'skills-cli':
             path = item['resolved_path']
             parts = Path(path).parts if path else ()
@@ -390,7 +420,10 @@ def check_updates(dry_run=False, offline=False, max_age=None):
             entry = lock.get(name, {})
             source, skill_path, old_hash = entry.get('source'), entry.get('skillPath'), entry.get('skillFolderHash')
             item['update_status'] = 'unknown'
-            if not offline and source and skill_path and old_hash:
+            if not offline and source and source.lower() in checked_sources:
+                item['check_method'] = 'manager'
+                item['update_status'] = 'update_available' if name in updates else 'up_to_date'
+            elif not offline and source and skill_path and old_hash:
                 if source not in trees:
                     try:
                         trees[source] = fetch_tree(source)
@@ -649,7 +682,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
     if not dry_run and lock_path is None:
         return 3, {'message': 'Another maintenance operation holds the lock.', 'deps': []}
     try:
-        checked = check_updates(dry_run=dry_run, offline=offline, max_age=max_age)
+        checked = check_updates(dry_run=dry_run, offline=offline, max_age=max_age, use_manager=False)
         inventory = collect(dry_run=True, no_probes=True)
         manifest = read_json(MANIFEST, {})
         state = read_json(state_dir / 'state.json', {})

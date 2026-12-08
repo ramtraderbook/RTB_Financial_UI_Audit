@@ -17,6 +17,22 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+class ManagerParserTests(unittest.TestCase):
+    def test_manager_check_sample(self):
+        output = '''Checking skills from source: nexu-io/open-design
+Checking skills from source: nextlevelbuilder/ui-ux-pro-max-skill
+  5 new skills available from nextlevelbuilder/ui-ux-pro-max-skill: banner-design, brand, design-system, design, ui-styling
+Checking skills from source: atlassian-labs/data-visualization-skill
+↑ d3-visualization has an update
+↑ visualization has an update
+
+105 skill(s) can be updated; run npx skills update to install
+'''
+        sources, updates = module.parse_manager_check(output)
+        self.assertEqual(sources, {'nexu-io/open-design', 'nextlevelbuilder/ui-ux-pro-max-skill', 'atlassian-labs/data-visualization-skill'})
+        self.assertEqual(updates, {'d3-visualization', 'visualization'})
+
+
 class CheckTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -25,6 +41,9 @@ class CheckTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {'RTB_UI_AUDIT_USER_HOME': str(self.home), 'RTB_UI_AUDIT_HOME': str(self.home / 'state'), 'RTB_UI_AUDIT_NO_PROBES': '1', 'PI_CODING_AGENT_DIR': str(self.home / 'pi')})
         self.env.start()
         self.addCleanup(self.env.stop)
+        manager = mock.patch.object(module, 'manager_check', return_value=None, create=True)
+        manager.start()
+        self.addCleanup(manager.stop)
         lock = self.home / '.agents/.skill-lock.json'
         lock.parent.mkdir(parents=True)
         lock.write_text(json.dumps({'skills': {
@@ -40,6 +59,26 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(err.getvalue(), '')
         return json.loads(out.getvalue())
+
+    def test_manager_first_and_fallback(self):
+        output = 'Checking skills from source: atlassian-labs/data-visualization-skill\n↑ visualization has an update\nChecking skills from source: nexu-io/open-design\n'
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['visualization']['source'] = 'atlassian-labs/data-visualization-skill'
+        data['skills']['design-review']['source'] = 'nexu-io/open-design'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'manager_check', return_value=output), mock.patch.object(module, 'fetch_tree') as fetch:
+            result = self.run_check('--dry-run')
+            deps = {d['name']: d for d in result['deps']}
+            self.assertEqual((deps['visualization']['update_status'], deps['visualization']['check_method']), ('update_available', 'manager'))
+            self.assertEqual((deps['design-review']['update_status'], deps['design-review']['check_method']), ('up_to_date', 'manager'))
+            fetch.assert_not_called()
+        with mock.patch.object(module, 'manager_check', return_value=None), mock.patch.object(module, 'fetch_tree', return_value={'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}):
+            result = self.run_check('--dry-run')
+            dep = next(d for d in result['deps'] if d['name'] == 'visualization')
+            self.assertEqual((dep['update_status'], dep['check_method']), ('up_to_date', 'github'))
+        result = self.run_check('--offline', '--dry-run')
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['check_method'], 'offline')
 
     def test_offline_check_preserves_state_bytes(self):
         state = self.home / 'state/state.json'
