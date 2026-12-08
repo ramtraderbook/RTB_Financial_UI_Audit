@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import time
@@ -273,6 +274,52 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
         self.assertFalse((self.skill / 'added.txt').exists())
+
+    def test_manager_removal_restores_skill_and_lock(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original = lock.read_bytes()
+        def runner(command):
+            shutil.rmtree(self.skill)
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(lock.read_bytes(), original)
+        backup = next((self.home / 'state/backups/design-review').iterdir())
+        self.assertIn(original, [p.read_bytes() for p in backup.iterdir() if p.is_file()])
+
+    def test_divergence_restores_canonical_and_manager_lock(self):
+        copy = self.home / '.claude/skills/design-review'
+        copy.mkdir(parents=True)
+        (copy / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        original = lock.read_bytes()
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text(self.original + 'updated', encoding='utf-8')
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual((copy / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(lock.read_bytes(), original)
+
+    def test_rollback_restores_missing_folder(self):
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        shutil.rmtree(self.skill)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'restored')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
 
     def test_failed_validation_restores(self):
         lock = self.home / '.agents/.skill-lock.json'

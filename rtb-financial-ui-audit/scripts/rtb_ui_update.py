@@ -500,7 +500,19 @@ def backup_skill(state_dir, name, target, info, lock_entry):
     backup = state_dir / 'backups' / name / stamp
     backup.mkdir(parents=True)
     shutil.copytree(target, backup / 'skill', ignore=lambda root, names: [name for name in names if excluded_entry(Path(root) / name)])
-    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp}
+    copies = []
+    seen = set()
+    for copy in info.get('agent_copies', []):
+        path = Path(copy['path'])
+        if copy.get('identical') and str(path) not in seen:
+            seen.add(str(path))
+            index = len(copies)
+            shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
+            copies.append(str(path))
+    lock_path = user_home() / '.agents/.skill-lock.json'
+    if lock_path.is_file():
+        (backup / 'manager-lock.json').write_bytes(lock_path.read_bytes())
+    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies}
     (backup / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     return backup, stamp
 
@@ -542,6 +554,18 @@ def restore_skill(source, target):
             else:
                 shutil.copy2(saved, dest)
     restore_dir(source, target)
+
+
+def restore_backup(backup, target):
+    metadata = read_json(backup / 'metadata.json', {})
+    restore_skill(backup / 'skill', target)
+    for index, path in enumerate(metadata.get('copies', [])):
+        restore_skill(backup / 'copies' / str(index), Path(path))
+    saved_lock = backup / 'manager-lock.json'
+    if saved_lock.is_file():
+        lock_path = user_home() / '.agents/.skill-lock.json'
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_bytes(saved_lock.read_bytes())
 
 
 def append_log(state_dir, name, status, stamp):
@@ -622,13 +646,10 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             except (OSError, ValueError):
                 valid = False
                 copy_problems = []
-            if copy_problems:
-                item.update(status='failed', reason='; '.join(copy_problems), backup=str(backup))
-                failed = True
-            elif not valid:
-                restore_skill(backup / 'skill', target)
-                original_lock_path.write_bytes(original_lock)
-                item.update(status='failed', reason='update or validation failed; backup restored', backup=str(backup))
+            if copy_problems or not valid:
+                restore_backup(backup, target)
+                reason = '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
+                item.update(status='failed', reason=reason, backup=str(backup))
                 failed = True
             else:
                 baselines[name] = content_hash(target)
@@ -715,14 +736,9 @@ def update_all(dry_run=False, offline=False):
         except (OSError, ValueError):
             valid = False
             copy_problems = []
-        if copy_problems:
-            for dep, _, _, _, stamp, _ in backups:
-                append_log(state_dir, dep['name'], 'update_all_failed', stamp)
-            result.update(status='failed', message='; '.join(copy_problems))
-            return 1, result
-        if not valid:
+        if copy_problems or not valid:
             for dep, target, _, backup, stamp, _ in backups:
-                restore_skill(backup / 'skill', target)
+                restore_backup(backup, target)
                 append_log(state_dir, dep['name'], 'update_all_failed', stamp)
             if original_lock is not None:
                 original_lock_path.write_bytes(original_lock)
@@ -771,8 +787,8 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     dep = deps[name]
     inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
     info = inventory[name]
-    target = Path(info['resolved_path']) if info['resolved_path'] else None
-    if not target or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
+    target = Path(info['resolved_path']) if info['resolved_path'] else Path(metadata.get('resolved_path', ''))
+    if not target.is_absolute() or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
     if dry_run:
         return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}
@@ -781,16 +797,20 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         return 3, {'message': 'Another maintenance operation holds the lock.', 'status': 'failed'}
     try:
         latest = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}[name]
-        if latest['resolved_path'] != str(target) or latest['hash'] != info['hash']:
+        if latest['resolved_path'] != info['resolved_path'] or latest['hash'] != info['hash']:
             return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
         current_lock = read_lock(home)
-        backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}))
+        if target.is_dir():
+            backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}))
+        else:
+            backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         try:
             restore_skill(chosen / 'skill', target)
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
         except (OSError, ValueError):
-            restore_skill(backup / 'skill', target)
+            if backup is not None:
+                restore_backup(backup, target)
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         state = read_json(state_dir / 'state.json', {})
