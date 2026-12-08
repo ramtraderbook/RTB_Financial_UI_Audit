@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import uuid
 
 from .hashing import QUERY_SECRET_PATTERN, content_hash, excluded_entry, redact_lock_entry
@@ -119,9 +120,14 @@ def restore_skill(source, target, recovery=None, displaced=None):
                 dest.mkdir(exist_ok=True)
                 restore_dir(saved, dest)
             else:
-                if dest.exists():
-                    dest.unlink()
-                shutil.copy2(saved, dest)
+                fd, temporary = tempfile.mkstemp(prefix='.rtb-', suffix='.tmp', dir=dst)
+                os.close(fd)
+                try:
+                    shutil.copy2(saved, temporary)
+                    os.replace(temporary, dest)
+                finally:
+                    if os.path.lexists(temporary):
+                        os.unlink(temporary)
     restore_dir(source, target)
 
 
@@ -241,7 +247,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
     roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
              for root in paths if expand_path(root, home)]
     allowed = any(root.is_relative_to(home.resolve()) and target.resolve().is_relative_to(root) and target.resolve() != root for root in roots)
-    if not info['resolved_path'] and (target.name not in [name] + dep.get('aliases', []) or target.parent.resolve() not in roots):
+    if not info['resolved_path'] and target.name not in [name] + dep.get('aliases', []):
         allowed = False
     if not target.is_absolute() or not allowed or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}

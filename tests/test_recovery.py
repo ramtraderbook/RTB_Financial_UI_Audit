@@ -2,6 +2,58 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_restore_copy_failure_preserves_destination_and_cleans_temp(self):
+        from rtb_ui.backup import restore_skill
+        source = self.home / 'saved'
+        source.mkdir()
+        (source / 'file.txt').write_bytes(b'saved')
+        target = self.home / 'target'
+        target.mkdir()
+        dest = target / 'file.txt'
+        dest.write_bytes(b'original')
+        before = set(target.iterdir())
+        def fail_copy(src, dst):
+            Path(dst).write_bytes(b'partial')
+            raise OSError('copy failed')
+        with mock.patch('rtb_ui.backup.shutil.copy2', side_effect=fail_copy):
+            with self.assertRaisesRegex(OSError, 'copy failed'):
+                restore_skill(source, target)
+        self.assertEqual(dest.read_bytes(), b'original')
+        self.assertEqual(set(target.iterdir()), before)
+
+    def test_restore_long_basename(self):
+        from rtb_ui.backup import restore_skill
+        source = self.home / 'saved'
+        source.mkdir()
+        name = 'x' * 230
+        try:
+            (source / name).write_bytes(b'saved')
+            (self.skill / name).write_bytes(b'original')
+        except OSError:
+            self.skipTest('OS cannot create a 230-byte basename')
+        restore_skill(source, self.skill)
+        self.assertEqual((self.skill / name).read_bytes(), b'saved')
+
+    def test_rollback_missing_discovery_nested_target_name_validation(self):
+        from rtb_ui.backup import rollback_dependency
+        manifest = module.read_json(module.MANIFEST, {})
+        dep = next(d for d in manifest['dependencies'] if d['name'] == 'design-review')
+        dep['aliases'] = ['review-alias']
+        manifest_path = self.home / 'manifest.json'
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        root = self.home / '.agents/skills'
+        tracked = mock.Mock(return_value=({'resolved_path': None, 'hash': None}, dep))
+        for name, expected in [('design-review', 0), ('review-alias', 0), ('wrong', 1)]:
+            with self.subTest(name=name):
+                target = root / 'one' / 'two' / name
+                backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+                metadata_path = backup / 'metadata.json'
+                metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+                metadata['resolved_path'] = str(target)
+                metadata_path.write_text(json.dumps(metadata), encoding='utf-8')
+                code, result = rollback_dependency('design-review', backup.name, dry_run=True, manifest_path=manifest_path, tracked_fn=tracked)
+                self.assertEqual((code, result['status']), (expected, 'planned' if expected == 0 else 'failed'))
+                self.assertFalse(target.exists())
     def test_corrupt_lock_is_not_empty_inventory(self):
         from rtb_ui.resolver import read_lock
         lock = self.home / '.agents/.skill-lock.json'
