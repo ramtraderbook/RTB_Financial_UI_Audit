@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 
 from .hashing import content_hash
+from .install import pending_shim
 from .paths import MANIFEST, user_home
 from .probes import project_inventory, tool_status
 from .resolver import agent_visibility, read_lock, resolve_dependency
@@ -23,6 +24,9 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
     deps = [resolve_dependency(dep, manifest, home, lock, baselines) for dep in manifest['dependencies']]
     changed = False
     inventory_issues = []
+    _, issue = pending_shim(home)
+    if issue:
+        inventory_issues.append(issue)
     for dep in deps:
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True

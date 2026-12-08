@@ -213,10 +213,57 @@ class InstallTests(unittest.TestCase):
                 self.assertNotEqual(code, 0, result)
                 self.assertEqual(shim.read_bytes(), original)
                 self.assertEqual({p.name for p in shim.parent.iterdir()}, before)
-                self.assertIn('not writable', result['message'].lower())
+                self.assertIn('could not', result['message'].lower())
+                self.assertIn('directory permissions' if method == 'NamedTemporaryFile' else 'destination permissions', result['message'].lower())
                 self.assertIn('left unchanged', result['message'].lower())
                 self.assertIn('--bin-dir', result['message'])
                 self.assertIn('permissions', result['message'].lower())
+
+    def test_permission_failure_without_existing_launcher(self):
+        from rtb_ui import install
+        for method in ('NamedTemporaryFile', 'replace'):
+            with self.subTest(method=method):
+                target = install.tempfile if method == 'NamedTemporaryFile' else install.os
+                with mock.patch.object(target, method, side_effect=PermissionError('denied')):
+                    code, result = self.run_cli('install')
+                self.assertEqual(code, 1)
+                self.assertIn('No launcher existed', result['message'])
+                self.assertIn('directory permissions' if method == 'NamedTemporaryFile' else 'destination permissions', result['message'])
+                self.assertNotIn('left unchanged', result['message'])
+                self.assertEqual(list((self.home / 'bin').iterdir()), [])
+
+    def test_pending_journal_reports_and_refuses_install(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        shim.write_bytes(b'partial')
+        backup = self.home / 'state/backups/shims/old/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(b'original')
+        marker = self.home / 'state/shim-recovery.json'
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        for command in ('status', 'doctor', 'install'):
+            code, result = self.run_cli(command, *(['--force'] if command == 'install' else ['--dry-run']))
+            self.assertEqual(code, 0 if command == 'status' else 1)
+            message = str(result).lower().replace('\\\\', '\\')
+            for item in (str(shim).lower(), str(backup).lower(), str(marker).lower(), 'verify', 'copy', 'delete'):
+                self.assertIn(item, message)
+            self.assertEqual(shim.read_bytes(), b'partial')
+            self.assertEqual(backup.read_bytes(), b'original')
+            self.assertEqual(marker.read_bytes(), before)
+        self.assertTrue((self.home / '.agents/skills/rtb-financial-ui-audit').exists())
+
+    def test_unparseable_journal_is_reported(self):
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        marker.write_text('{')
+        for command in ('status', 'doctor', 'install'):
+            code, result = self.run_cli(command)
+            self.assertEqual(code, 0 if command == 'status' else 1)
+            self.assertIn(str(marker).lower(), str(result).lower().replace('\\\\', '\\'))
+            self.assertIn('unparseable', str(result).lower())
+        self.assertEqual(marker.read_text(), '{')
+        self.assertFalse((self.home / 'bin/rtb-ui-update').exists())
 
     def test_default_refresh_callable(self):
         from rtb_ui import install

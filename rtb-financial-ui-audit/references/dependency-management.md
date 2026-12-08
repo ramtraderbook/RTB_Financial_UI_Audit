@@ -21,7 +21,7 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 
 ## Shim installation
 
-Shim writes use atomic replacement. If the bin directory is not writable, installation fails and leaves the existing launcher unchanged. Fix permissions or select a writable directory with `install --bin-dir <dir>`.
+Shim writes use atomic replacement. On permission failure, check the reported directory or destination permissions, or select a writable directory with `install --bin-dir <dir>`. For a pending legacy shim recovery journal, verify the reported backup, copy it over the reported shim, then delete the reported journal manually.
 
 ## Dependency recovery
 

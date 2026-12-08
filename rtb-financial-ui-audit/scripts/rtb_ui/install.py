@@ -1,5 +1,6 @@
 """Install and uninstall discovery links and command shims."""
 import datetime
+import json
 import os
 from pathlib import Path
 import shlex
@@ -77,6 +78,20 @@ def backup_shim(path, data, home):
     return destination
 
 
+def pending_shim(home):
+    marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
+    try:
+        data = json.loads(marker.read_text(encoding='utf-8'))
+        shim, backup = data['shim'], data['backup']
+        if not all(isinstance(p, str) and p and Path(p).is_absolute() for p in (shim, backup)):
+            raise ValueError('invalid paths')
+        return Path(shim), f'Pending shim recovery journal {marker}: verify backup {backup}, copy it over shim {shim}, then delete the journal {marker}.'
+    except FileNotFoundError:
+        return None, ''
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError):
+        return None, f'Unparseable or unreadable shim recovery journal: {marker}; inspect it before changing launchers.'
+
+
 def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, bin_dir=None, *, manifest_path=MANIFEST, run_fn=None):
     home = user_home()
     canonical = Path(__file__).resolve().parents[2]
@@ -94,7 +109,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         shims[bindir / 'rtb-ui-update.cmd'] = ('@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "' + str(canonical / 'scripts/rtb-ui-update.cmd') + '" %*\r\n').encode('utf-8')
     actions = []
     failed = False
-    permission_failure = False
+    permission_failure = ''
+    pending_path, pending_message = pending_shim(home)
     for path in links:
         link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
@@ -120,6 +136,9 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():
+        if pending_message and (pending_path is None or os.path.normcase(os.path.abspath(pending_path)) == os.path.normcase(os.path.abspath(path))):
+            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message}); failed = True
+            continue
         link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
         try:
@@ -145,16 +164,19 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     actions[-1]['backup'] = str(backup)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = None
+                stage = 'directory'
                 try:
                     temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+                    stage = 'temporary file'
                     with temp:
                         temp_path = Path(temp.name)
                         temp.write(content)
                     if path.suffix != '.cmd':
                         temp_path.chmod(0o755)
+                    stage = 'destination'
                     os.replace(temp_path, path)
                 except PermissionError:
-                    permission_failure = True
+                    permission_failure = f'Shim {path} could not be installed or replaced. ' + ('The existing launcher was left unchanged. ' if exists else 'No launcher existed. ') + f'Check {stage} permissions or choose a writable directory with --bin-dir.'
                     raise
                 finally:
                     if temp_path is not None and temp_path.exists():
@@ -171,6 +193,6 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         except OSError:
             refresh = 'failed'
     return (1 if failed else 0), {'actions': actions, 'warning': warning, 'registry_refresh': refresh,
-        'message': ('The bin directory is not writable; the existing launcher was left unchanged. Fix permissions or choose a writable directory with --bin-dir.' if permission_failure else 'Pi/Gentle Shell: /reload or restart; Claude Code/Codex: start a new session.')}
+        'message': permission_failure or pending_message or 'Pi/Gentle Shell: /reload or restart; Claude Code/Codex: start a new session.'}
 
 
