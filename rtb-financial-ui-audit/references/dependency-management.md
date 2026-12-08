@@ -19,6 +19,18 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 
 `--max-age` must be non-negative. `update-all --force` cannot be combined with `--policy check-only`. For install, `--force` replaces foreign discovery links and backs up then replaces foreign regular files at command-shim paths; discovery directories and real skill folders are never replaced.
 
+## Shim recovery
+
+When a bin directory prevents atomic replacement but an existing owned shim is writable, `install` can back it up under the state directory's `backups/shims/` and refresh it in place after verifying its identity, regular-file type and single-link count. This fallback does not apply to foreign shims. It writes and syncs `shim-recovery.json` in the state directory before writing the shim, and attempts to restore the original bytes if the write fails.
+
+An interrupted refresh leaves the journal for recovery. `status` reports it and `doctor` diagnoses it; run `install` with the original `--bin-dir` to validate the journal and backup and restore the shim if needed. `install --dry-run` reports the planned recovery without performing it. If validation or recovery fails, installation reports failure; retain the journal and backup for inspection.
+
+## Dependency recovery
+
+On a rejected install, newly found wildcard matches are quarantined only when their full contents match the newly installed primary skill. Other matches are preserved and reported in `preserved_wildcard_matches`; pre-existing paths are not quarantined. Rejected files are retained under `backups/rejected-installs/`.
+
+If persisting update state fails, `update --json` can report a per-dependency `state_error`, and `update-all --json` can report a top-level `state_error`. The redacted error describes the state-write failure; the update is treated as failed and recovery is attempted. Text output also reports the error. Check state-directory permissions and inspect recovery results before retrying.
+
 Backups contain the canonical managed skill files, recorded agent copies and discovery links, metadata, and only that skill's redacted lock entry—not the full manager lock. Credential-like files and symlinks within skills are excluded. Full lock bytes are retained only in memory for automatic recovery during the current update. Explicit rollback restores the canonical folder and recorded copies, restores unredacted lock-entry values while retaining current values where the backup is redacted, and resets the content baseline. A real directory replacing a discovery link during a failed update is retained under `backups/replaced-links/<timestamp>/` before the link is recreated.
 
 CLI probes are disabled by `RTB_UI_AUDIT_USER_HOME`, `--offline`, or `--no-probes` (also by `RTB_UI_AUDIT_NO_PROBES=1`). Redirecting only OS `HOME` or `USERPROFILE` does not disable probes.

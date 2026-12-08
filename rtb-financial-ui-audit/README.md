@@ -83,6 +83,8 @@ Use the same custom directories when uninstalling. Use `<command> --help` for co
 
 Run `rtb-ui-update rollback` to list backups, then `rtb-ui-update rollback <dep> [--to <timestamp>]` to restore one; the current skill is backed up first. Check the restored skill and links before resuming. Keep any manual backups under `~/.rtb-financial-ui-audit/backups/manual/`; inspect and restore them manually when applicable. If `RTB_UI_AUDIT_HOME` is set, use its corresponding `backups/manual/` directory instead.
 
+If `doctor` reports pending shim recovery, run `install` with the same `--bin-dir` used originally. See [dependency management](references/dependency-management.md#shim-recovery) for the journal and backup procedure.
+
 ### Refresh discovery
 
 After installation or updates, use `/reload` or restart Pi/Gentle Shell, then `/skill-registry:refresh` as appropriate; alternatively run `gentle-ai skill-registry refresh` from the project. Start a new Claude Code or Codex session. Verify actual session discovery: refresh alone does not execute a skill.

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Hardened state handling and maintenance locks, backup recovery, installation conflict handling, CLI option validation and MCP probing.
 - Clarified supported per-command options and the backup-and-replace behavior of forced shim installation.
+- Documented backed-up in-place shim refresh and journal-based recovery after interruption.
+- Documented preservation of unmatched wildcard paths on rejected installs and `state_error` reporting for update state-write failures.
 
 ## [0.1.0] - 2026-12-08
 
