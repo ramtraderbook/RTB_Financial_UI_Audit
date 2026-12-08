@@ -19,14 +19,11 @@ def create_discovery_link(path, target):
     except OSError:
         if os.name != 'nt':
             raise
-        # cmd expands metacharacters even when subprocess is invoked without a shell.
-        # Refuse paths that cannot be passed safely to the junction fallback.
-        if any(c in str(value) for value in (path, target) for c in '&|<>^%!"\r\n()'):
-            raise OSError('junction path contains unsupported command metacharacters')
-        command = f'mklink /J "{path}" "{target}"'
-        result = subprocess.run(['cmd', '/d', '/v:off', '/c', command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if result.returncode:
-            raise OSError('junction creation failed')
+        try:
+            from _winapi import CreateJunction
+        except ImportError as exc:
+            raise OSError('Windows junction API is unavailable') from exc
+        CreateJunction(str(target), str(path))
 
 
 def is_junction(path):

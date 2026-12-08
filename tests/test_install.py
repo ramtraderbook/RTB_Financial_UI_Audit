@@ -69,15 +69,40 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.run_cli('install', '--force')[0], 0)
         self.assertEqual(link.resolve(), SCRIPT.parent.parent)
 
-    def test_junction_rejects_shell_metacharacters(self):
-        path = self.home / 'link&other'
+    def test_junction_accepts_shell_metacharacters_without_subprocess(self):
+        path = self.home / 'link (x86)&%'
+        target = self.home / 'target (x86)&%'
+        api = mock.Mock()
+        with mock.patch('rtb_ui.install.os.symlink', side_effect=OSError), \
+             mock.patch('rtb_ui.install.os.name', 'nt'), \
+             mock.patch.dict('sys.modules', {'_winapi': api}), \
+             mock.patch('rtb_ui.install.subprocess.run') as run:
+            module.create_discovery_link(path, target)
+        api.CreateJunction.assert_called_once_with(str(target), str(path))
+        run.assert_not_called()
+
+    def test_missing_junction_api_fails_without_subprocess(self):
+        path = self.home / 'link'
         target = self.home / 'target'
         with mock.patch('rtb_ui.install.os.symlink', side_effect=OSError), \
              mock.patch('rtb_ui.install.os.name', 'nt'), \
+             mock.patch.dict('sys.modules', {'_winapi': None}), \
              mock.patch('rtb_ui.install.subprocess.run') as run:
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, 'junction.*unavailable'):
                 module.create_discovery_link(path, target)
-            run.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(path.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions only')
+    def test_real_junction_with_metacharacters(self):
+        from rtb_ui import install
+        target = self.home / 'target (x86)&%'
+        target.mkdir()
+        path = self.home / 'link (x86)&%'
+        with mock.patch('rtb_ui.install.os.symlink', side_effect=OSError):
+            install.create_discovery_link(path, target)
+        self.assertEqual(path.resolve(), target.resolve())
+        self.assertTrue(install.is_junction(path))
 
     def test_dry_run(self):
         code, result = self.run_cli('install', '--dry-run')
