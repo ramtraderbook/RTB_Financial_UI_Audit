@@ -527,7 +527,7 @@ def maintenance_lock(state_dir):
                 pass
 
 
-def backup_skill(state_dir, name, target, info, lock_entry):
+def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, save_lock=True):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     backup = state_dir / 'backups' / name / stamp
     backup.mkdir(parents=True)
@@ -536,13 +536,13 @@ def backup_skill(state_dir, name, target, info, lock_entry):
     seen = set()
     for copy in info.get('agent_copies', []):
         path = Path(copy['path'])
-        if copy.get('identical') and str(path) not in seen:
+        if (all_copies or copy.get('identical')) and str(path) not in seen:
             seen.add(str(path))
             index = len(copies)
             shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
             copies.append(str(path))
     lock_path = user_home() / '.agents/.skill-lock.json'
-    if lock_path.is_file():
+    if save_lock and lock_path.is_file():
         (backup / 'manager-lock.json').write_bytes(lock_path.read_bytes())
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
              if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
@@ -735,7 +735,13 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             lock_path.unlink(missing_ok=True)
 
 
-def update_all(dry_run=False, offline=False):
+def tracked_info(name, manifest, home, lock):
+    dep = next((d for d in manifest['dependencies'] if d['name'] == name),
+               {'name': name, 'required': False, 'install_method': 'skills-cli'})
+    return resolve_dependency(dep, manifest, home, lock, {}), dep
+
+
+def update_all(dry_run=False, offline=False, force=False):
     if offline:
         return 0, {'status': 'skipped', 'offline': True, 'message': 'Offline: global update skipped.', 'not_covered': []}
     home = user_home()
@@ -748,38 +754,37 @@ def update_all(dry_run=False, offline=False):
         lock = read_lock(home)
         state = read_json(state_dir / 'state.json', {})
         baselines = state.get('baselines', {})
-        inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
+        tracked_baselines = state.get('tracked_baselines', {})
         not_covered = {dep['name'] for dep in manifest['dependencies'] if dep['install_method'] != 'skills-cli'}
         not_covered.update(name for name, entry in lock.items() if entry.get('sourceType') not in (None, 'github'))
         for root in (home / '.agents/skills', home / '.claude/skills'):
             if root.is_dir():
                 not_covered.update(p.name for p in root.iterdir() if p.is_dir() and p.name not in lock)
         targets = []
-        managed_names = {dep['name'] for dep in manifest['dependencies'] if dep['install_method'] == 'skills-cli'}
-        discovery_roots = {expand_path(root, home) for roots in manifest['agent_discovery'].values() for root in roots if expand_path(root, home)}
-        unsafe = sorted(name for name in lock if name not in managed_names and any(
-            Path(root).is_dir() and any(p.name == name and p.is_dir() for p in Path(root).iterdir()) for root in discovery_roots))
-        for dep in manifest['dependencies']:
-            if dep['install_method'] != 'skills-cli':
+        unsafe = []
+        roots = [Path(expand_path(root, home)) for roots in manifest['agent_discovery'].values()
+                 for root in roots if expand_path(root, home)]
+        for name, entry in lock.items():
+            if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..'):
+                unsafe.append(str(name)); continue
+            info, dep = tracked_info(name, manifest, home, lock)
+            locations = [loc for loc in info['locations'] if any(Path(loc['path']).parent == root for root in roots)]
+            if not locations:
                 continue
-            name = dep['name']
-            info = inventory[name]
-            if not info['resolved_path']:
-                continue
-            entry = lock.get(name, {})
-            source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
-            if (not entry.get('skillFolderHash') or entry.get('source', '').lower() != source.lower()
-                    or name not in baselines or info['issues']):
+            info['locations'] = locations
+            selected = locations[0]
+            info['resolved_path'], info['hash'] = selected['resolved_path'], selected['hash']
+            if not selected['hash'] or (name in tracked_baselines and any(loc['hash'] != tracked_baselines[name] for loc in locations) and not force):
                 unsafe.append(name)
-            else:
-                targets.append((dep, info, entry))
+            targets.append((dep, info, entry))
         command = ['npx', 'skills@latest', 'update', '-g', '-y']
-        result = {'command': command, 'not_covered': sorted(not_covered)}
+        result = {'command': command, 'not_covered': sorted(not_covered),
+                  'backups': [dep['name'] for dep, _, _ in targets], 'skills': []}
         if unsafe:
             result.update(status='needs_authorization', message='Unsafe installed dependencies prevent the global update.', unsafe=unsafe)
             return 1, result
         if dry_run:
-            result.update(status='planned', message='Global update planned.', backups=[dep['name'] for dep, _, _ in targets])
+            result.update(status='planned', message='Global update planned.', skills=[{'name': dep['name'], 'status': 'planned' if dep['name'] in tracked_baselines else 'no_baseline (backup planned)'} for dep, _, _ in targets])
             return 0, result
         backups = []
         original_lock_path = home / '.agents/.skill-lock.json'
@@ -787,8 +792,9 @@ def update_all(dry_run=False, offline=False):
         for dep, info, entry in targets:
             target = Path(info['resolved_path'])
             expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
-            backup, stamp = backup_skill(state_dir, dep['name'], target, info, entry)
+            backup, stamp = backup_skill(state_dir, dep['name'], target, info, entry, all_copies=True, save_lock=not backups)
             backups.append((dep, target, expected, backup, stamp, info))
+            result['skills'].append({'name': dep['name'], 'backup': str(backup), 'status': 'backed_up' if dep['name'] in tracked_baselines else f'no_baseline (backup at {backup})'})
         warnings = []; warning_markers = []
         try:
             code = run_command(command)
@@ -807,14 +813,22 @@ def update_all(dry_run=False, offline=False):
                 append_log(state_dir, dep['name'], 'update_all_failed', stamp)
             if original_lock is not None:
                 original_lock_path.write_bytes(original_lock)
+            for item in result['skills']:
+                item['validation'] = 'restored'
             if warnings:
                 result.update(status='needs_authorization', message='manager reported warnings', warning_lines=warnings, warning_markers=warning_markers)
             else:
                 result.update(status='failed', message='Global update failed; managed backups restored.')
             return 1, result
         for dep, target, _, _, stamp, _ in backups:
-            baselines[dep['name']] = content_hash(target)
+            digest = content_hash(target)
+            tracked_baselines[dep['name']] = digest
+            if dep['name'] in baselines:
+                baselines[dep['name']] = digest
             append_log(state_dir, dep['name'], 'updated_all', stamp)
+        for item in result['skills']:
+            item['validation'] = 'ok'
+        state['tracked_baselines'] = tracked_baselines
         state['baselines'] = baselines
         state.pop('last_check', None)
         write_state(state_dir, state)
@@ -839,12 +853,11 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     root = state_dir / 'backups'
     if name is None:
         backups = []
-        for dep_name in deps:
-            folder = root / dep_name
-            if folder.is_dir():
-                backups.extend({'name': dep_name, 'timestamp': p.name} for p in sorted(folder.iterdir()) if p.is_dir() and (p / 'metadata.json').is_file())
+        for folder in sorted(root.iterdir()) if root.is_dir() else []:
+            if folder.is_dir() and not folder.is_symlink():
+                backups.extend({'name': folder.name, 'timestamp': p.name} for p in sorted(folder.iterdir()) if p.is_dir() and (p / 'metadata.json').is_file())
         return 0, {'message': 'Available backups.', 'backups': backups}
-    if name not in deps or (timestamp is not None and not re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', timestamp)):
+    if not name or Path(name).name != name or name in ('.', '..') or (timestamp is not None and not re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', timestamp)):
         return 1, {'message': 'Invalid dependency or backup timestamp.', 'status': 'failed'}
     folder = root / name
     candidates = sorted((p for p in folder.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', p.name)), reverse=True) if folder.is_dir() else []
@@ -852,9 +865,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     if not chosen:
         return 1, {'message': 'Backup not found.', 'status': 'failed'}
     metadata = read_json(chosen / 'metadata.json', {})
-    dep = deps[name]
-    inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
-    info = inventory[name]
+    info, dep = tracked_info(name, manifest, home, read_lock(home))
     target = Path(info['resolved_path']) if info['resolved_path'] else Path(metadata.get('resolved_path', ''))
     roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
              for root in paths if expand_path(root, home)]
@@ -867,7 +878,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
     if lock_path is None:
         return 3, {'message': 'Another maintenance operation holds the lock.', 'status': 'failed'}
     try:
-        latest = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}[name]
+        latest, _ = tracked_info(name, manifest, home, read_lock(home))
         if latest['resolved_path'] != info['resolved_path'] or latest['hash'] != info['hash']:
             return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
         current_lock = read_lock(home)
@@ -886,6 +897,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         state = read_json(state_dir / 'state.json', {})
         state.setdefault('baselines', {})[name] = content_hash(target)
+        state.setdefault('tracked_baselines', {})[name] = content_hash(target)
         state.pop('last_check', None)
         write_state(state_dir, state)
         lock_file = home / '.agents/.skill-lock.json'
@@ -1018,7 +1030,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('status', 'doctor', 'check', 'update', 'update-all'):
-        sub.add_parser(name, parents=[common])
+        command_parser = sub.add_parser(name, parents=[common])
+        if name == 'update-all':
+            command_parser.add_argument('--force', action='store_true', help='allow backed-up locally modified tracked skills')
     for name in ('install', 'uninstall'):
         install_parser = sub.add_parser(name, parents=[common], help=f'{name} global discovery links and command shims')
         install_parser.add_argument('--agent-dir', action='append', help='additional agent skills directory (repeatable)')
@@ -1066,7 +1080,7 @@ def main(argv=None):
                         print(line)
         return code
     if args.command == 'update-all':
-        code, data = update_all(getattr(args, 'dry_run', False), getattr(args, 'offline', False))
+        code, data = update_all(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'force', False))
         if getattr(args, 'json', False):
             print(json.dumps(data, indent=2))
         else:
@@ -1076,7 +1090,12 @@ def main(argv=None):
                 print('Markers: ' + ', '.join(data['warning_markers']))
                 for line in data['warning_lines']:
                     print(line)
+            for item in data.get('skills', []):
+                print(f"{item['name']}: {item['status']}" + (f"; validation: {item['validation']}" if 'validation' in item else ''))
+            if data.get('unsafe'):
+                print('Refused: ' + ', '.join(data['unsafe']))
             if data.get('status') == 'planned':
+                print('Backups planned: ' + ', '.join(data['backups']))
                 print(' '.join(data['command']))
         return code
     if args.command == 'rollback':

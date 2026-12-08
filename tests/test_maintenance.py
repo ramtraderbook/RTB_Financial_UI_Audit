@@ -416,7 +416,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(extra.read_text(encoding='utf-8'), 'reference')
             self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
 
-    def test_update_all_refuses_unprotected_non_manifest_tracked_skill(self):
+    def test_update_all_protects_non_manifest_tracked_skill(self):
         skill = self.home / '.agents/skills/custom-skill'
         skill.mkdir(parents=True)
         content = '---\nname: custom-skill\ndescription: Customized\n---\nlocal changes\n'
@@ -425,18 +425,64 @@ class UpdateTests(unittest.TestCase):
         data = json.loads(lock.read_text(encoding='utf-8'))
         data['skills']['custom-skill'] = {'source': 'owner/repo', 'sourceType': 'github', 'skillFolderHash': '0' * 40}
         lock.write_text(json.dumps(data), encoding='utf-8')
+        module.collect(no_probes=True)
+        (skill / 'SKILL.md').write_text(content + 'modified\n', encoding='utf-8')
         before = lock.read_bytes()
-        output, error = io.StringIO(), io.StringIO()
-        with mock.patch.object(module, 'run_command') as runner, contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
-            code = module.main(['update-all', '--json'])
-        self.assertEqual(code, 1)
-        self.assertEqual(error.getvalue(), '')
-        data = json.loads(output.getvalue())
-        self.assertEqual(data['status'], 'needs_authorization')
-        self.assertIn('custom-skill', data['unsafe'])
-        runner.assert_not_called()
+        def execute(*args):
+            output, error = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main(['update-all', '--json', *args])
+            self.assertEqual(error.getvalue(), '')
+            return code, json.loads(output.getvalue())
+        with mock.patch.object(module, 'run_command', return_value=0) as runner, mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = execute()
+            self.assertEqual(code, 1)
+            self.assertEqual(result['status'], 'needs_authorization')
+            self.assertIn('custom-skill', result['unsafe'])
+            runner.assert_not_called()
+            self.assertEqual(lock.read_bytes(), before)
+            code, result = execute('--force')
+            self.assertEqual(code, 0)
+            self.assertEqual(result['status'], 'updated')
+            self.assertEqual(runner.call_count, 1)
+        backup = next((self.home / 'state/backups/custom-skill').iterdir())
+        self.assertEqual((backup / 'skill/SKILL.md').read_text(encoding='utf-8'), content + 'modified\n')
+
+    def test_update_all_no_baseline_rollback_and_validation(self):
+        skill = self.home / '.agents/skills/custom-skill'
+        skill.mkdir(parents=True)
+        content = '---\nname: custom-skill\ndescription: Customized\n---\nlocal changes\n'
+        (skill / 'SKILL.md').write_text(content, encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['custom-skill'] = {'source': 'owner/repo', 'skillFolderHash': 'old'}
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        def execute(command, *args):
+            output, error = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main([command, '--json', *args])
+            self.assertEqual(error.getvalue(), '')
+            return code, json.loads(output.getvalue())
+        def update(command):
+            (skill / 'SKILL.md').write_text(content + 'updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=update), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = execute('update-all')
+        self.assertEqual(code, 0)
+        self.assertIn('no_baseline', json.dumps(result))
+        self.assertIn('backup at ', json.dumps(result))
+        code, result = execute('rollback', 'custom-skill')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'restored')
         self.assertEqual((skill / 'SKILL.md').read_text(encoding='utf-8'), content)
-        self.assertEqual(lock.read_bytes(), before)
+        def invalid(command):
+            (skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=invalid):
+            code, result = execute('update-all')
+        self.assertEqual(code, 1)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual((skill / 'SKILL.md').read_text(encoding='utf-8'), content)
 
     def test_update_all_backs_up_before_global_command_and_dry_run(self):
         (self.home / '.agents/skills/manual-skill').mkdir()
