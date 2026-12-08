@@ -1,11 +1,14 @@
 """Update approved dependencies, including missing installations."""
 import datetime
+import fnmatch
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 
 
 def normalize_source(source, *, require_url=False):
@@ -17,6 +20,41 @@ def normalize_source(source, *, require_url=False):
     pattern = r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)' if require_url else r'(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)'
     match = re.fullmatch(pattern, source, re.IGNORECASE | re.ASCII)
     return match.group(1) if match else None
+
+
+def full_tree_hash(root):
+    """Hash every entry without following links; reject ambiguous trees."""
+    digest = hashlib.sha256()
+    def visit(path, relative):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('link or reparse point in tree')
+        if stat.S_ISDIR(info.st_mode):
+            digest.update(b'D' + len(relative).to_bytes(8, 'big') + relative)
+            with os.scandir(path) as entries:
+                children = sorted((entry.name for entry in entries))
+            for name in children:
+                child_relative = (relative + b'/' if relative else b'') + os.fsencode(name)
+                visit(path / name, child_relative)
+        elif stat.S_ISREG(info.st_mode):
+            digest.update(b'F' + len(relative).to_bytes(8, 'big') + relative)
+            with path.open('rb') as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            digest.update(info.st_size.to_bytes(8, 'big'))
+        else:
+            raise ValueError('unsupported tree entry')
+    visit(root, b'')
+    return digest.digest()
+
+
+def state_error_description(exc, api):
+    description = api['redact_lock_entry'](str(exc))
+    description = ''.join(' ' if ord(char) < 32 or ord(char) == 127 else char for char in description)
+    return f"{type(exc).__name__}: {' '.join(description.split())}"
 
 
 def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
@@ -112,7 +150,8 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                         api['record_baseline'](state, name, installed['hash'])
                         state.pop('last_check', None)
                         api['write_state'](state_dir, state)
-                    except Exception:
+                    except Exception as exc:
+                        item['state_error'] = state_error_description(exc, api)
                         valid = False
                         state = api['read_json'](state_dir / 'state.json', {})
                         baselines = state.setdefault('baselines', {})
@@ -120,10 +159,27 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     candidates.update(Path(p) for pattern in patterns for p in glob.glob(pattern))
                     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
                     quarantine = state_dir / 'backups' / 'rejected-installs' / stamp
+                    primary = home / '.agents' / 'skills' / name
+                    try:
+                        primary_hash = full_tree_hash(primary) if primary not in existed else None
+                    except (OSError, ValueError):
+                        primary_hash = None
+                    preserved = []
                     for index, path in enumerate(sorted(candidates - existed, key=str)):
                         if os.path.lexists(path):
+                            wildcard = any(glob.has_magic(pattern) and fnmatch.fnmatch(str(path), pattern) for pattern in patterns)
+                            if wildcard:
+                                try:
+                                    matches = primary_hash is not None and full_tree_hash(path) == primary_hash
+                                except (OSError, ValueError):
+                                    matches = False
+                                if not matches:
+                                    preserved.append(str(path))
+                                    continue
                             quarantine.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(path), str(quarantine / str(index)))
+                    if preserved:
+                        item['preserved_wildcard_matches'] = preserved
                     if original_lock is not None:
                         manager_lock.parent.mkdir(parents=True, exist_ok=True)
                         manager_lock.write_bytes(original_lock)
@@ -183,7 +239,8 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     api['record_baseline'](state, name, api['content_hash'](target))
                     state.pop('last_check', None)
                     api['write_state'](state_dir, state)
-                except Exception:
+                except Exception as exc:
+                    item['state_error'] = state_error_description(exc, api)
                     valid = False
                     state = api['read_json'](state_dir / 'state.json', {})
                     baselines = state.setdefault('baselines', {})

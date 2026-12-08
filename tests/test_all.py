@@ -2,6 +2,26 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_state_error_reported_in_json_and_text(self):
+        before = (self.home / 'state/state.json').read_bytes()
+        for json_mode in (True, False):
+            out, err = io.StringIO(), io.StringIO()
+            args = ['update-all'] + (['--json'] if json_mode else [])
+            with mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module, 'write_state', side_effect=PermissionError('read-only token=secret\nretry')) as writer, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(args)
+            self.assertEqual((code, err.getvalue()), (1, ''))
+            writer.assert_called_once()
+            if json_mode:
+                data = json.loads(out.getvalue())
+                self.assertEqual(data['message'], 'Global update failed; managed backups restored.')
+                self.assertEqual(data['state_error'], 'PermissionError: read-only [REDACTED] retry')
+            else:
+                self.assertIn('State write failed', out.getvalue())
+                self.assertIn('permissions', out.getvalue())
+                self.assertNotIn('secret', out.getvalue())
+            self.assertEqual((self.home / 'state/state.json').read_bytes(), before)
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
     def test_recovery_continues_after_restore_error_and_state_failure(self):
         lock = self.home / '.agents/.skill-lock.json'
         state = self.home / 'state/state.json'

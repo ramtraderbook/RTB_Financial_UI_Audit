@@ -3,6 +3,8 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 
+from .update import state_error_description
+
 
 def update_all(dry_run=False, offline=False, force=False, *, api):
     if offline:
@@ -107,7 +109,8 @@ def update_all(dry_run=False, offline=False, force=False, *, api):
                 state['baselines'] = baselines
                 state.pop('last_check', None)
                 api['write_state'](state_dir, state)
-            except Exception:
+            except Exception as exc:
+                result['state_error'] = state_error_description(exc, api)
                 valid = False
         if copy_problems or not valid:
             for item, (dep, target, _, backup, stamp, _) in zip(result['skills'], backups):

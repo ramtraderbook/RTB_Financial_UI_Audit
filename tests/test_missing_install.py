@@ -48,29 +48,59 @@ class MissingInstallTests(unittest.TestCase):
         manifest['candidate_locations'].append('~/wild/*/{name}')
         module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
         new = self.home / 'wild/new/visualization'
+        independent = self.home / 'wild/independent/visualization'
+        primary = self.home / '.agents/skills/visualization'
         def runner(command):
-            new.mkdir(parents=True)
-            (new / 'SKILL.md').write_text('bad', encoding='utf-8')
+            for path, content in ((new, 'bad'), (primary, 'bad'), (independent, 'independent')):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text(content, encoding='utf-8')
             return 1
         with mock.patch.object(module, 'run_command', side_effect=runner):
             code, result = self.execute_update()
         self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (1, 'failed'))
         self.assertFalse(new.exists())
+        self.assertEqual((independent / 'SKILL.md').read_text(encoding='utf-8'), 'independent')
+        self.assertIn(str(independent), next(d for d in result['deps'] if d['name'] == 'visualization')['preserved_wildcard_matches'])
         self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
+
+    def test_wildcard_with_extra_excluded_file_is_preserved(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['candidate_locations'].append('~/wild/*/{name}')
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        primary = self.home / '.agents/skills/visualization'
+        independent = self.home / 'wild/independent/visualization'
+        def runner(command):
+            for path in (primary, independent):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('same', encoding='utf-8')
+            (independent / '.env').write_text('custom', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual((code, item['status']), (1, 'failed'))
+        self.assertEqual((independent / '.env').read_text(encoding='utf-8'), 'custom')
+        self.assertIn(str(independent), item['preserved_wildcard_matches'])
+        self.assertFalse(primary.exists())
 
     def test_state_write_failure_rolls_back_first_install(self):
         lock = self.home / '.agents/.skill-lock.json'
         before = lock.read_bytes()
         target = self.home / '.agents/skills/visualization'
         copy = self.home / '.claude/skills/visualization'
+        expected_hash = []
         def runner(command):
             for path in (target, copy):
                 path.mkdir(parents=True)
                 (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            expected_hash.append(module.content_hash(target))
             lock.write_text(json.dumps({'skills': {'visualization': {'source': 'atlassian-labs/data-visualization-skill'}}}), encoding='utf-8')
             return 0
-        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'write_state', side_effect=OSError('state failed')):
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'write_state', side_effect=OSError('state failed')) as writer:
             code, result = self.execute_update()
+        writer.assert_called_once()
+        self.assertEqual(writer.call_args.args[1]['baselines']['visualization'], expected_hash[0])
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['state_error'], 'OSError: state failed')
         self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (1, 'failed'))
         self.assertFalse(target.exists())
         self.assertFalse(copy.exists())

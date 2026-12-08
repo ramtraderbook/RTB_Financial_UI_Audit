@@ -175,6 +175,8 @@ def main(argv=None):
             for dep in data['deps']:
                 detail = ' '.join(dep['command']) if dep.get('status') == 'planned' else dep.get('reason', '')
                 print(f"{dep['name']:<28} {dep['status']}: {detail}")
+                if dep.get('state_error'):
+                    print('State write failed; check state-directory permissions: ' + dep['state_error'])
                 if dep.get('warning_lines'):
                     print('Markers: ' + ', '.join(dep['warning_markers']))
                     for line in dep['warning_lines']:
@@ -187,6 +189,8 @@ def main(argv=None):
         else:
             print(data['message'])
             print('Not covered: ' + (', '.join(data.get('not_covered', [])) or 'none'))
+            if data.get('state_error'):
+                print('State write failed; check state-directory permissions: ' + data['state_error'])
             if data.get('warning_lines'):
                 print('Markers: ' + ', '.join(data['warning_markers']))
                 for line in data['warning_lines']:
