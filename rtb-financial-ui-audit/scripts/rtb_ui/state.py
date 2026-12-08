@@ -28,12 +28,13 @@ def write_state(state_dir, state):
         return value
 
     payload = json.dumps(redact(state), indent=2, sort_keys=True) + '\n'
+    destination = (state_dir / 'state.json').resolve()
     temp_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=state_dir, delete=False) as stream:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.parent, delete=False) as stream:
             temp_path = stream.name
             stream.write(payload)
-        os.replace(temp_path, state_dir / 'state.json')
+        os.replace(temp_path, destination)
     finally:
         if temp_path is not None and os.path.exists(temp_path):
             os.unlink(temp_path)

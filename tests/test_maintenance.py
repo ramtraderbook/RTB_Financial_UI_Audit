@@ -19,6 +19,31 @@ Checking skills from source: atlassian-labs/data-visualization-skill
 
 
 class CheckTests(CheckFixture, unittest.TestCase):
+    def test_cache_results_keep_public_shape(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
+        with mock.patch.object(module, 'fetch_tree', return_value=tree):
+            dry = self.run_check('--dry-run')
+            fresh = self.run_check('--save-cache')
+            reused = self.run_check('--max-age', '10')
+        self.assertFalse(dry['reused'])
+        self.assertFalse(fresh['reused'])
+        self.assertTrue(reused['reused'])
+        for result in (dry, fresh, reused):
+            self.assertNotIn('strategy', result)
+            self.assertEqual(set(result), {'timestamp', 'deps', 'offline', 'lock_digest', 'manager_exit_code', 'message', 'reused'})
+
+    def test_failed_refresh_invalidates_previous_success(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
+        with mock.patch.object(module, 'fetch_tree', side_effect=[tree, OSError('unavailable'), tree]) as fetch:
+            self.assertFalse(self.run_check('--save-cache')['offline'])
+            failed = self.run_check('--save-cache')
+            self.assertTrue(failed['offline'])
+            self.assertFalse(failed['reused'])
+            retried = self.run_check('--max-age', '10')
+            self.assertFalse(retried['reused'])
+            self.assertFalse(retried['offline'])
+            self.assertEqual(fetch.call_count, 3)
+
     def test_manager_exit_codes_and_unparseable_fallback(self):
         output = 'Checking skills from source: owner/repo\n↑ visualization has an update\n'
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
@@ -160,6 +185,7 @@ sys.exit(m.main(sys.argv[2:]))
             self.assertEqual(fetch.call_count, 1)
             state_path = self.home / 'state/state.json'
             state = json.loads(state_path.read_text(encoding='utf-8'))
+            state.pop('last_check_strategy', None)
             state['last_check'].pop('strategy', None)
             state_path.write_text(json.dumps(state), encoding='utf-8')
             result = module.check_updates(max_age=10, use_manager=False)
