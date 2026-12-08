@@ -447,6 +447,9 @@ class UpdateTests(unittest.TestCase):
 
     def test_manager_removal_restores_skill_and_lock(self):
         lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['sourceUrl'] = 'https://user:token@github.com/nexu-io/open-design'
+        lock.write_text(json.dumps(data), encoding='utf-8')
         original = lock.read_bytes()
         def runner(command):
             shutil.rmtree(self.skill)
@@ -459,7 +462,12 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
         self.assertEqual(lock.read_bytes(), original)
         backup = next((self.home / 'state/backups/design-review').iterdir())
-        self.assertIn(original, [p.read_bytes() for p in backup.iterdir() if p.is_file()])
+        for path in backup.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'user:token', path.read_bytes())
+                self.assertNotEqual(path.read_bytes(), original)
+        entry = json.loads((backup / 'lock-entry.json').read_text(encoding='utf-8'))
+        self.assertTrue(entry['sourceUrl'].startswith('https://[REDACTED]@github.'))
 
     def test_divergence_restores_canonical_and_manager_lock(self):
         copy = self.home / '.claude/skills/design-review'

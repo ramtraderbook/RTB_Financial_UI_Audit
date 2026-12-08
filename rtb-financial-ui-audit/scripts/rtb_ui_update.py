@@ -456,6 +456,9 @@ class CommandResult(int):
         return value
 
 
+SECRET_PATTERN = re.compile(r'(?i)bearer\s+\S+|(?:key|token|password)\s*=\s*\S+|(?:ghp_|gho_|github_pat_|sk-)[A-Za-z0-9_\-]+|[A-Za-z0-9_+/=-]{20,}')
+
+
 def run_command(command):
     """Capture manager warnings without exposing unredacted output."""
     executable = shutil.which(command[0])
@@ -465,7 +468,7 @@ def run_command(command):
         return subprocess.run([executable, *command[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
     result = subprocess.run([executable, *command[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', check=False)
     marker = re.compile(r'warning|flagged|risk|audit|malicious|unsafe', re.I)
-    secret = re.compile(r'(?i)bearer\s+\S+|(?:key|token|password)\s*=\s*\S+|(?:ghp_|gho_|github_pat_|sk-)[A-Za-z0-9_\-]+|[A-Za-z0-9_+/=-]{20,}')
+    secret = SECRET_PATTERN
     lines, markers = [], set()
     for line in (result.stdout + '\n' + result.stderr).splitlines():
         matches = marker.findall(line)
@@ -575,9 +578,17 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
             index = len(copies)
             shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
             copies.append(str(path))
-    lock_path = user_home() / '.agents/.skill-lock.json'
-    if save_lock and lock_path.is_file():
-        (backup / 'manager-lock.json').write_bytes(lock_path.read_bytes())
+    def redact(value, key=''):
+        if isinstance(value, dict):
+            return {k: redact(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [redact(v) for v in value]
+        if isinstance(value, str):
+            value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
+            if key not in ('commit', 'skillFolderHash'):
+                value = SECRET_PATTERN.sub('[REDACTED]', value)
+        return value
+    (backup / 'lock-entry.json').write_text(json.dumps(redact(lock_entry), indent=2) + '\n', encoding='utf-8')
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
              if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
@@ -633,11 +644,6 @@ def restore_backup(backup, target):
         path = Path(link['path'])
         if not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path):
             create_discovery_link(path, Path(link['target']))
-    saved_lock = backup / 'manager-lock.json'
-    if saved_lock.is_file():
-        lock_path = user_home() / '.agents/.skill-lock.json'
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.write_bytes(saved_lock.read_bytes())
 
 
 def append_log(state_dir, name, status, stamp):
@@ -820,6 +826,8 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 copy_problems = []
             if copy_problems or not valid:
                 restore_backup(backup, target)
+                original_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                original_lock_path.write_bytes(original_lock)
                 reason = 'manager reported warnings' if warnings else '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
                 item.update(status='needs_authorization' if warnings else 'failed', reason=reason, backup=str(backup))
                 if warnings:
