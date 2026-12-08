@@ -320,6 +320,23 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
             self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
             self.assertEqual(lock.read_bytes(), original)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions only')
+    def test_backup_excludes_nested_junction_and_contents(self):
+        import _winapi
+        outside = self.home / 'outside'
+        outside.mkdir()
+        (outside / 'sentinel.txt').write_text('sentinel', encoding='utf-8')
+        nested = self.skill / 'nested'
+        nested.mkdir()
+        junction = nested / 'junction'
+        _winapi.CreateJunction(str(outside), str(junction))
+        self.assertTrue((junction / 'sentinel.txt').is_file())
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        saved = backup / 'skill' / 'nested' / 'junction'
+        self.assertFalse(os.path.lexists(saved))
+        self.assertFalse((saved / 'sentinel.txt').exists())
+        self.assertEqual((outside / 'sentinel.txt').read_text(encoding='utf-8'), 'sentinel')
+
     def test_backup_excludes_credentials_and_symlinks(self):
         (self.skill / '.env').write_text('fixture', encoding='utf-8')
         (self.skill / 'auth.json').write_text('fixture', encoding='utf-8')

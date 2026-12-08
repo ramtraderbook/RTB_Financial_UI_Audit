@@ -163,6 +163,28 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
         self.assertEqual(state['baselines']['design-review'], module.content_hash(self.skill))
         self.assertEqual(state['tracked_baselines']['design-review'], module.content_hash(self.skill))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions only')
+    def test_rollback_retargets_stale_discovery_junction(self):
+        import _winapi
+        link = self.home / '.claude/skills/design-review'
+        link.parent.mkdir(parents=True)
+        _winapi.CreateJunction(str(self.skill), str(link))
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        stale = self.home / 'stale'
+        stale.mkdir()
+        (stale / 'sentinel.txt').write_text('untouched', encoding='utf-8')
+        os.rmdir(link)
+        _winapi.CreateJunction(str(stale), str(link))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (0, '', 'restored'))
+        self.assertTrue(os.path.isjunction(link) or link.is_symlink())
+        self.assertEqual(link.resolve(), self.skill.resolve())
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual((stale / 'sentinel.txt').read_text(encoding='utf-8'), 'untouched')
+
     def test_legacy_rollback_restores_hash_commit_and_missing_link(self):
         lock = self.home / '.agents/.skill-lock.json'
         data = json.loads(lock.read_text(encoding='utf-8'))
