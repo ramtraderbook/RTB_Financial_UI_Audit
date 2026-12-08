@@ -26,6 +26,9 @@ from rtb_ui.resolver import frontmatter, agent_visibility, read_lock, resolve_de
 from rtb_ui.report import collect as _collect, diagnostics, fallback_warnings, render_report
 from rtb_ui.check import fetch_tree, manager_check, parse_manager_check, trusted_manager_results
 from rtb_ui.check import check_updates as _check_updates
+from rtb_ui.backup import backup_skill, restore_skill, restore_backup, divergent_copies, tracked_info
+from rtb_ui.backup import rollback_dependency as _rollback_dependency
+from rtb_ui.install import create_discovery_link, shim_owned, install_skill as _install_skill
 
 
 def maintenance_lock(state_dir):
@@ -68,113 +71,6 @@ def run_command(command):
             markers.update(m.lower() for m in matches)
             lines.append(secret.sub('[REDACTED]', QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', line))[:200])
     return CommandResult(result.returncode, lines, sorted(markers))
-
-
-def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, save_lock=True):
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-    backup = state_dir / 'backups' / name / stamp
-    backup.mkdir(parents=True)
-    shutil.copytree(target, backup / 'skill', ignore=lambda root, names: [name for name in names if excluded_entry(Path(root) / name)])
-    copies = []
-    seen = set()
-    for copy in info.get('agent_copies', []):
-        path = Path(copy['path'])
-        if (all_copies or copy.get('identical')) and str(path) not in seen:
-            seen.add(str(path))
-            index = len(copies)
-            shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
-            copies.append(str(path))
-    (backup / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(lock_entry), indent=2) + '\n', encoding='utf-8')
-    links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
-             if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
-    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
-    (backup / 'metadata.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(metadata, indent=2)) + '\n', encoding='utf-8')
-    return backup, stamp
-
-
-def restore_skill(source, target):
-    """Restore managed files without touching excluded entries in the target."""
-    target.mkdir(parents=True, exist_ok=True)
-    def remove_managed(directory):
-        for entry in directory.iterdir():
-            if excluded_entry(entry):
-                continue
-            if entry.is_dir():
-                remove_managed(entry)
-                if not any(entry.iterdir()):
-                    entry.rmdir()
-            else:
-                entry.unlink()
-    def restore_dir(src, dst):
-        for entry in dst.iterdir():
-            if excluded_entry(entry):
-                continue
-            saved = src / entry.name
-            if entry.is_dir():
-                if saved.is_dir():
-                    restore_dir(saved, entry)
-                else:
-                    remove_managed(entry)
-                    if not any(entry.iterdir()):
-                        entry.rmdir()
-            elif not saved.is_file():
-                entry.unlink()
-        for saved in src.iterdir():
-            dest = dst / saved.name
-            if excluded_entry(dest):
-                continue
-            if saved.is_dir():
-                dest.mkdir(exist_ok=True)
-                restore_dir(saved, dest)
-            else:
-                shutil.copy2(saved, dest)
-    restore_dir(source, target)
-
-
-def restore_backup(backup, target):
-    metadata = read_json(backup / 'metadata.json', {})
-    restore_skill(backup / 'skill', target)
-    for index, path in enumerate(metadata.get('copies', [])):
-        restore_skill(backup / 'copies' / str(index), Path(path))
-    for index, link in enumerate(metadata.get('links', [])):
-        path = Path(link['path'])
-        is_link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
-        if path.is_dir() and not is_link:
-            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-            quarantine = backup.parents[2] / 'backups' / 'replaced-links' / stamp
-            quarantine.mkdir(parents=True)
-            shutil.move(str(path), str(quarantine / str(index)))
-        if not path.exists() and not is_link:
-            create_discovery_link(path, Path(link['target']))
-
-
-def create_discovery_link(path, target):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.symlink(target, path, target_is_directory=True)
-    except OSError:
-        if os.name != 'nt':
-            raise
-        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if result.returncode:
-            raise OSError('junction creation failed')
-
-
-def divergent_copies(info, target):
-    """Re-hash each previously discovered independent agent copy after an update."""
-    digest = content_hash(target)
-    problems = []
-    for loc in info.get('locations', []):
-        if loc.get('link_target') and not (Path(loc['path']).is_dir() and same_real_path(loc['path'], loc['link_target'])):
-            problems.append(f"missing or changed discovery link at {loc['path']}")
-    for copy in info['agent_copies']:
-        try:
-            path = Path(copy['path'])
-            if not path.is_dir() or content_hash(path) != digest:
-                problems.append(f"{copy['agent']} divergent copy at {path}")
-        except OSError:
-            problems.append(f"{copy['agent']} divergent or unreadable copy at {copy['path']}")
-    return problems
 
 
 def update_dependencies(dry_run=False, offline=False, max_age=None):
@@ -354,12 +250,6 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             lock_path.unlink(missing_ok=True)
 
 
-def tracked_info(name, manifest, home, lock):
-    dep = next((d for d in manifest['dependencies'] if d['name'] == name),
-               {'name': name, 'required': False, 'install_method': 'skills-cli'})
-    return resolve_dependency(dep, manifest, home, lock, {}), dep
-
-
 def update_all(dry_run=False, offline=False, force=False):
     if offline:
         return 0, {'status': 'skipped', 'offline': True, 'message': 'Offline: global update skipped.', 'not_covered': []}
@@ -492,194 +382,13 @@ def update_all(dry_run=False, offline=False, force=False):
 
 
 def rollback_dependency(name=None, timestamp=None, dry_run=False):
-    home = user_home()
-    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
-    manifest = read_json(MANIFEST, {})
-    deps = {dep['name']: dep for dep in manifest['dependencies']}
-    root = state_dir / 'backups'
-    if name is None:
-        backups = []
-        for folder in sorted(root.iterdir()) if root.is_dir() else []:
-            if folder.is_dir() and not folder.is_symlink():
-                backups.extend({'name': folder.name, 'timestamp': p.name} for p in sorted(folder.iterdir()) if p.is_dir() and (p / 'metadata.json').is_file())
-        return 0, {'message': 'Available backups.', 'backups': backups}
-    if not name or Path(name).name != name or name in ('.', '..') or (timestamp is not None and not re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', timestamp)):
-        return 1, {'message': 'Invalid dependency or backup timestamp.', 'status': 'failed'}
-    folder = root / name
-    candidates = sorted((p for p in folder.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', p.name)), reverse=True) if folder.is_dir() else []
-    chosen = next((p for p in candidates if timestamp is None or p.name == timestamp), None)
-    if not chosen:
-        return 1, {'message': 'Backup not found.', 'status': 'failed'}
-    metadata = read_json(chosen / 'metadata.json', {})
-    info, dep = tracked_info(name, manifest, home, read_lock(home))
-    target = Path(info['resolved_path']) if info['resolved_path'] else Path(metadata.get('resolved_path', ''))
-    roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
-             for root in paths if expand_path(root, home)]
-    allowed = any(root.is_relative_to(home.resolve()) and target.resolve().is_relative_to(root) and target.resolve() != root for root in roots)
-    if not target.is_absolute() or not allowed or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
-        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
-    copies = metadata.get('copies', [])
-    if not isinstance(copies, list) or any(
-            not isinstance(value, str) or not Path(value).is_absolute()
-            or Path(value).name != name or Path(value).parent.resolve() not in roots
-            or Path(value).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(value)
-            or not (chosen / 'copies' / str(index)).is_dir()
-            for index, value in enumerate(copies)):
-        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
-    links = metadata.get('links', [])
-    if not isinstance(links, list) or any(
-            not isinstance(link, dict) or not isinstance(link.get('path'), str)
-            or not isinstance(link.get('target'), str) or not Path(link['path']).is_absolute()
-            or Path(link['path']).name != name or Path(link['path']).parent.resolve() not in roots
-            or not same_real_path(link['target'], target)
-            for link in links):
-        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
-    if dry_run:
-        return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}
-    lock_path = maintenance_lock(state_dir)
-    if lock_path is None:
-        return 3, {'message': 'Another maintenance operation holds the lock.', 'status': 'failed'}
-    try:
-        latest, _ = tracked_info(name, manifest, home, read_lock(home))
-        if latest['resolved_path'] != info['resolved_path'] or latest['hash'] != info['hash']:
-            return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
-        current_lock = read_lock(home)
-        if target.is_dir():
-            backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}), all_copies=True)
-        else:
-            backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-        try:
-            restore_backup(chosen, target)
-            if frontmatter(target, name, dep.get('aliases', [])):
-                raise ValueError('invalid restored skill')
-        except (OSError, ValueError):
-            if backup is not None:
-                restore_backup(backup, target)
-            append_log(state_dir, name, 'rollback_failed', stamp)
-            return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
-        state = read_json(state_dir / 'state.json', {})
-        record_baseline(state, name, content_hash(target))
-        state.pop('last_check', None)
-        write_state(state_dir, state)
-        lock_file = home / '.agents/.skill-lock.json'
-        lock_data = read_json(lock_file, {})
-        saved_entry = read_json(chosen / 'lock-entry.json', {})
-        if not (chosen / 'lock-entry.json').exists():
-            saved_entry = {key: metadata[key] for key in ('skillFolderHash', 'commit') if metadata.get(key) is not None}
-        if isinstance(saved_entry, dict) and saved_entry:
-            current_entry = lock_data.setdefault('skills', {}).setdefault(name, {})
-            for key, value in saved_entry.items():
-                if '[REDACTED]' not in json.dumps(value):
-                    current_entry[key] = value
-            lock_file.parent.mkdir(parents=True, exist_ok=True)
-            lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
-        append_log(state_dir, name, 'restored', stamp)
-        return 0, {'message': 'Backup restored.', 'status': 'restored', 'name': name, 'timestamp': chosen.name, 'backup': str(backup)}
-    finally:
-        lock_path.unlink(missing_ok=True)
-
-
-def shim_owned(content, target):
-    try:
-        text = content.decode('utf-8')
-    except UnicodeDecodeError:
-        return False
-    target = str(target)
-    variants = [target, target.replace('\\', '/')]
-    if os.name == 'nt' and len(target) >= 3 and target[1:3] == ':\\':
-        variants.append('/' + target[0] + target[2:].replace('\\', '/'))
-    if os.name == 'nt':
-        text = text.casefold()
-        variants = [value.casefold() for value in variants]
-    return any(value in text for value in variants)
+    return _rollback_dependency(name, timestamp, dry_run, manifest_path=MANIFEST,
+                                lock_fn=maintenance_lock, tracked_fn=tracked_info)
 
 
 def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, bin_dir=None):
-    home = user_home()
-    canonical = Path(__file__).resolve().parent.parent
-    manifest = read_json(MANIFEST, {})
-    name = manifest['self']['name']
-    discovery = manifest['agent_discovery']
-    roots = [next(root for root in discovery['codex'] if root == '~/.agents/skills'),
-             next(root for root in discovery['claude-code'] if root == '~/.claude/skills')]
-    roots = [Path(expand_path(root, home)) for root in roots] + [Path(p).expanduser() for p in (agent_dirs or [])]
-    links = list(dict.fromkeys(root.absolute() / name for root in roots))
-    bindir = Path(bin_dir).expanduser().absolute() if bin_dir else home / 'bin'
-    shell_target = shlex.quote(str(canonical / 'scripts/rtb-ui-update.sh'))
-    if os.name == 'nt':
-        shell_target = '"$(cygpath -u ' + shell_target + ')"'
-    shell = '#!/usr/bin/env bash\nexec ' + shell_target + ' "$@"\n'
-    shims = {bindir / 'rtb-ui-update': shell.encode('utf-8')}
-    if os.name == 'nt':
-        shims[bindir / 'rtb-ui-update.cmd'] = ('@echo off\r\ncall "' + str(canonical / 'scripts/rtb-ui-update.cmd') + '" %*\r\n').encode('utf-8')
-    actions = []
-    failed = False
-    for path in links:
-        link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
-        exists = link or path.exists()
-        ours = link and same_real_path(path, canonical)
-        if uninstall:
-            status = 'planned' if ours and dry_run else 'removed' if ours else 'unchanged'
-        elif ours:
-            status = 'unchanged'
-        elif exists and (not link or not force):
-            status = 'conflict'; failed = True
-        else:
-            status = 'planned' if dry_run else 'linked'
-        actions.append({'path': str(path), 'status': status})
-        if status in ('linked', 'removed'):
-            try:
-                if link:
-                    if getattr(os.path, 'isjunction', lambda _: False)(path):
-                        os.rmdir(path)
-                    else:
-                        path.unlink()
-                if status == 'linked':
-                    create_discovery_link(path, canonical)
-            except OSError as exc:
-                actions[-1].update(status='failed', reason=str(exc)); failed = True
-    for path, content in shims.items():
-        link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
-        exists = link or path.exists()
-        try:
-            existing = path.read_bytes() if exists and not link and path.is_file() else None
-            target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
-            ours = existing is not None and shim_owned(existing, target)
-            if uninstall:
-                status = 'planned' if ours and dry_run else 'removed' if ours else 'unchanged'
-            elif existing == content:
-                status = 'unchanged'
-            elif exists and (existing is None or (not ours and not force)):
-                status = 'conflict'; failed = True
-            else:
-                status = 'planned' if dry_run else 'updated' if exists else 'created'
-            actions.append({'path': str(path), 'status': status})
-            if status == 'removed':
-                path.unlink()
-            elif status in ('created', 'updated'):
-                if exists and not ours:
-                    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
-                    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-                    backup = state_dir / 'backups' / 'shims' / stamp
-                    backup.mkdir(parents=True, exist_ok=False)
-                    shutil.copy2(path, backup / path.name)
-                    actions[-1]['backup'] = str(backup / path.name)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-                if path.suffix != '.cmd':
-                    path.chmod(0o755)
-        except OSError as exc:
-            actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
-    on_path = any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(bindir)) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
-    warning = '' if on_path or uninstall else f'{bindir} is not on PATH.'
-    refresh = 'not run'
-    if not uninstall and not dry_run and not failed and shutil.which('gentle-ai'):
-        try:
-            refresh = 'ok' if run_command(['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
-        except OSError:
-            refresh = 'failed'
-    return (1 if failed else 0), {'actions': actions, 'warning': warning, 'registry_refresh': refresh,
-        'message': 'Pi/Gentle Shell: /reload or restart; Claude Code/Codex: start a new session.'}
+    return _install_skill(uninstall, dry_run, force, agent_dirs, bin_dir,
+                          manifest_path=MANIFEST, run_fn=run_command)
 
 
 def main(argv=None):
