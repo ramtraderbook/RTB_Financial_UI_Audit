@@ -133,7 +133,8 @@ def update_all(dry_run=False, offline=False, force=False, *, api):
             if warnings:
                 result.update(status='needs_authorization', message='manager reported warnings', warning_lines=warnings, warning_markers=warning_markers)
             else:
-                result.update(status='failed', message='Global update failed; recovery attempted.')
+                recovered = result['lock_recovery'] == 'restored' and all(item['validation'] == 'restored' for item in result['skills'])
+                result.update(status='failed', message='Global update failed; managed backups restored.' if recovered else 'Global update failed; recovery attempted.')
             return 1, result
         for dep, _, _, _, stamp, _ in backups:
             api['append_log'](state_dir, dep['name'], 'updated_all', stamp)

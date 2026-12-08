@@ -15,7 +15,7 @@ def normalize_source(source, *, require_url=False):
     if source.lower().endswith('.git'):
         source = source[:-4]
     pattern = r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)' if require_url else r'(?:https://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)'
-    match = re.fullmatch(pattern, source, re.IGNORECASE)
+    match = re.fullmatch(pattern, source, re.IGNORECASE | re.ASCII)
     return match.group(1) if match else None
 
 

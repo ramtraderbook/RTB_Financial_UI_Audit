@@ -2,6 +2,23 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_lookalike_lock_host_is_rejected(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_bytes())
+        data['skills']['design-review']['source'] = 'https://g\u0131thub.com/nexu-io/open-design'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        before = lock.read_bytes()
+        baseline = json.loads((self.home / 'state/state.json').read_bytes())['baselines']
+        checked = {'deps': [{'name': 'design-review', 'update_status': 'update_available'}], 'offline': False}
+        with mock.patch.object(module, 'check_updates', return_value=checked), mock.patch.object(module, 'run_command', return_value=0) as run:
+            code, result = self.run_update()
+        item = next(d for d in result['deps'] if d['name'] == 'design-review')
+        self.assertEqual((code, item['status'], item['reason']), (0, 'needs_authorization', 'lock source does not match verified manifest source'))
+        run.assert_not_called()
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(json.loads((self.home / 'state/state.json').read_bytes())['baselines'], baseline)
+
     def test_manifest_source_forms_allow_updates(self):
         manifest = module.read_json(module.MANIFEST, {})
         path = self.home / 'manifest.json'

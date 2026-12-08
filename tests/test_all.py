@@ -20,7 +20,7 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
                         raise OSError('inaccessible')
                     return original_restore(backup, target)
                 out, err = io.StringIO(), io.StringIO()
-                with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'restore_backup', side_effect=restore), mock.patch.object(module, 'write_state', side_effect=OSError('state failed') if mode == 'state' else module.write_state), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'restore_backup', side_effect=restore), mock.patch.object(module, 'write_state', side_effect=OSError('state failed') if mode == 'state' else module.write_state) as writer, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = module.main(['update-all', '--json'])
                 data = json.loads(out.getvalue())
                 self.assertEqual((code, err.getvalue(), data['status']), (1, '', 'failed'))
@@ -28,12 +28,15 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
                 self.assertEqual(lock.read_bytes(), before_lock)
                 self.assertEqual(state.read_bytes(), before_state)
                 if mode == 'restore':
+                    self.assertEqual(data['message'], 'Global update failed; recovery attempted.')
                     items = {item['name']: item for item in data['skills']}
                     self.assertEqual(items['design-review']['validation'], 'restore_failed')
                     self.assertIn('inaccessible', items['design-review']['restore_error'])
                     self.assertEqual(items['visualization']['validation'], 'restored')
                     (self.skill / 'SKILL.md').write_text(self.original, encoding='utf-8')
                 else:
+                    writer.assert_called_once()
+                    self.assertEqual(data['message'], 'Global update failed; managed backups restored.')
                     self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
 
     def test_recovery_continues_when_destination_is_a_file(self):
