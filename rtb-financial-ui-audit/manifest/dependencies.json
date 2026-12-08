@@ -19,6 +19,7 @@
   ],
   "tools": [
     {"name":"chrome-devtools-mcp", "repository":"https://github.com/ChromeDevTools/chrome-devtools-mcp", "server_name":"chrome-devtools", "required":true, "detection_hints":{"codex":"~/.codex/config.toml (CLI probe)","claude-code":"~/.claude.json (CLI probe only)","pi":"~/.pi/agent/mcp.json", "gentle-shell":"~/.gentle-shell/agent/mcp.json"}},
+    {"name":"playwright", "repository":"https://github.com/microsoft/playwright-mcp", "server_name":"playwright", "required":false},
     {"name":"@playwright/test", "repository":"https://github.com/microsoft/playwright", "scope":"project", "required":true},
     {"name":"@axe-core/playwright", "repository":"https://github.com/dequelabs/axe-core", "scope":"project", "required":true},
     {"name":"lighthouse", "scope":"project", "required":false}

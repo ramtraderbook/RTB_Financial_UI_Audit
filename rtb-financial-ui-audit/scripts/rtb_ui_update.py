@@ -139,9 +139,10 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
                 issues.append(issue)
     if not locations:
         issues.append('missing')
-    if len(targets) > 1:
+    comparable = [loc for loc in locations if 'node_modules' not in Path(loc['path']).parts]
+    if len({loc['resolved_path'] for loc in comparable}) > 1:
         issues.append('duplicate')
-        if len(set(hashes.values())) > 1:
+        if len({loc['hash'] for loc in comparable if loc['hash']}) > 1:
             issues.append('divergent')
     selected = locations[0] if locations else None
     digest = selected['hash'] if selected else None
@@ -149,7 +150,9 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
     if modified:
         issues.append('locally_modified')
     entry = lock.get(name, {})
-    result = {'name': name, 'required': dep['required'], 'status': 'ok' if not issues else issues[0],
+    selected_issues = selected['issues'] if selected else ['missing']
+    result = {'name': name, 'required': dep['required'], 'status': selected_issues[0] if selected_issues else 'ok',
+              'versions_found': len(package) if dep['install_method'] == 'gentle-pi-package' else None,
               'resolved_path': selected['resolved_path'] if selected else None,
               'link_target': selected['link_target'] if selected else None,
               'source': entry.get('source', 'untracked'), 'sourceUrl': entry.get('sourceUrl'),
@@ -158,6 +161,7 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
               'hash': digest, 'hash_scope': 'Excludes .git, credential-like files and symlinked files',
               'locally_modified': modified, 'locations': locations,
               'agents': agent_visibility(name, aliases, manifest, home), 'issues': issues}
+    result['native_discovery'] = {agent: visibility['visible'] for agent, visibility in result['agents'].items()}
     return result
 
 
@@ -181,7 +185,7 @@ def mcp_json_status(path, name):
     return 'configured' if name in obj['mcpServers'] else 'not_configured'
 
 
-def tool_status(manifest, home, disabled):
+def tool_status(manifest, home, disabled, project=None):
     tools = []
     for tool in manifest['tools']:
         item = {'name': tool['name'], 'required': tool['required']}
@@ -191,15 +195,19 @@ def tool_status(manifest, home, disabled):
                               'pi': mcp_json_status(home / '.pi/agent/mcp.json', name),
                               'gentle-shell': mcp_json_status(home / '.gentle-shell/agent/mcp.json', name)}
         else:
-            package = Path.cwd() / 'package.json'
-            data = read_json(package, {})
-            deps = {**data.get('dependencies', {}), **data.get('devDependencies', {})} if isinstance(data, dict) else {}
-            item['status'] = 'configured' if tool['name'] in deps else 'not_configured'
+            if project is None:
+                item['status'] = 'project-level (checked per project)'
+            else:
+                project = Path(project)
+                data = read_json(project / 'package.json', {})
+                deps = data.get('devDependencies', {}) if isinstance(data, dict) else {}
+                installed = (project / 'node_modules' / tool['name']).is_dir()
+                item['status'] = 'configured' if tool['name'] in deps or installed else 'not_configured'
         tools.append(item)
     return tools
 
 
-def collect(dry_run=False):
+def collect(dry_run=False, project=None, no_probes=False):
     manifest = read_json(MANIFEST, {})
     home = user_home()
     state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
@@ -216,9 +224,9 @@ def collect(dry_run=False):
         state_dir.mkdir(parents=True, exist_ok=True)
         state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     self_dep = manifest['self']
-    disabled = os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
+    disabled = no_probes or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
-            'tools': tool_status(manifest, home, disabled),
+            'tools': tool_status(manifest, home, disabled, project),
             'self': {'name': self_dep['name'], 'agents': agent_visibility(self_dep['name'], self_dep.get('aliases', []), manifest, home)},
             'probes_disabled': disabled,
             'runtime': {name: bool(shutil.which(name)) for name in ('python', 'node', 'npx', 'git')}}
@@ -230,15 +238,20 @@ def diagnostics(data):
         for issue in dep['issues']:
             result.append(f"{dep['name']}: {issue}; inspect the installed skill and resolve the issue")
         for agent, visibility in dep['agents'].items():
-            if visibility['cli_available'] and not visibility['visible']:
-                result.append(f"{dep['name']}: missing {agent} discovery link; link a validated copy")
+            for path in visibility['locations']:
+                location = next((loc for loc in dep['locations'] if loc['path'] == path), None)
+                if location and location['issues']:
+                    result.append(f"{dep['name']}: {agent} sees {', '.join(location['issues'])} at {path}")
+                if location and location['hash'] and dep['hash'] and location['hash'] != dep['hash']:
+                    result.append(f"{dep['name']}: {agent} sees divergent copy at {path}")
     for agent, visibility in data['self']['agents'].items():
         if visibility['cli_available'] and not visibility['visible']:
             result.append(f"self: missing {agent} discovery link; install the skill")
     for tool in data['tools']:
-        if 'agents' in tool:
+        if 'agents' in tool and tool['name'] != 'playwright':
             for agent, status in tool['agents'].items():
-                if status != 'configured' and not (status == 'unknown' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
+                fallback = next((t for t in data['tools'] if t['name'] == 'playwright'), {}).get('agents', {}).get(agent) == 'configured' or any(t['name'] == '@playwright/test' and t.get('status') == 'configured' for t in data['tools'])
+                if status != 'configured' and not fallback and not (status == 'unknown' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
                     result.append(f"{tool['name']}: {agent} MCP {status}; verify configuration")
     for name, available in data['runtime'].items():
         if not available:
@@ -251,6 +264,8 @@ def main(argv=None):
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--dry-run', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--offline', action='store_true', default=argparse.SUPPRESS)
+    common.add_argument('--project', default=argparse.SUPPRESS)
+    common.add_argument('--no-probes', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--policy', choices=['auto-safe', 'check-only'], default=argparse.SUPPRESS)
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
     sub = parser.add_subparsers(dest='command', required=True)
@@ -259,7 +274,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
-    data = collect(getattr(args, 'dry_run', False))
+    data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False))
     if args.command == 'doctor':
         data['diagnostics'] = diagnostics(data)
     if getattr(args, 'json', False):

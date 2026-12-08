@@ -1,6 +1,6 @@
 # Dependency preflight and maintenance
 
-Run `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check|update|update-all|rollback> [--json] [--dry-run] [--policy auto-safe|check-only] [--offline]`. Once installed, `rtb-ui-update <subcommand>` is available on PowerShell, cmd and Bash. Local state is `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`.
+Currently available: `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor> [--json] [--dry-run] [--project <dir>] [--no-probes]`. Without `--project`, project-level tools are not checked; with it, devDependencies and node_modules are inspected. Maintenance commands are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided. Local state is `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`. The following preflight describes the intended maintenance workflow, not yet available functionality.
 
 ## Each new audit
 

@@ -65,7 +65,7 @@ Browser evidence: Chrome DevTools or Playwright; use axe-core when available. Re
 9. Verify relevant tests, before/after captures and data fidelity; never auto-update snapshots.
 10. Report actual results, scores where supported, remaining issues and limitations.
 
-For `status --json`, read each selected dependency's `deps[].resolved_path` SKILL.md; inspect status and issues first. Do not execute unreviewed sources. Use `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check|update|update-all|rollback> [--json] [--dry-run] [--policy auto-safe|check-only] [--offline]` or installed `rtb-ui-update <subcommand>`. `update-all` is explicit-only; doctor exits 1 on issues.
+For `status --json`, read each selected dependency's `deps[].resolved_path` SKILL.md; inspect status and issues first. Do not execute unreviewed sources. The currently implemented commands are `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor> [--json] [--dry-run] [--project <dir>] [--no-probes]`; doctor exits 1 on issues. Maintenance commands are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided.
 
 ## Output Contract
 

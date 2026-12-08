@@ -132,12 +132,40 @@ class StatusTests(unittest.TestCase):
         self.assertIn('symlink', dep['hash_scope'].lower())
         self.assertIn('.git', dep['hash_scope'])
 
-    def test_unimplemented_commands(self):
-        for command in ('check','update','update-all','rollback'):
-            result = self.run_cli(command)
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stdout.strip(), 'not implemented yet')
-            self.assertEqual(result.stderr, '')
+    def test_canonical_copy_is_not_stub_when_claude_copy_is_stub(self):
+        canonical = self.skill('ui-ux-pro-max')
+        stub = self.skill('ui-ux-pro-max', root='.claude/skills', desc='Catalog-only listing')
+        data = self.data('doctor', '--dry-run', code=1)
+        dep = next(d for d in data['deps'] if d['name'] == 'ui-ux-pro-max')
+        self.assertEqual(dep['resolved_path'], str(canonical.resolve()))
+        self.assertEqual(dep['status'], 'ok')
+        self.assertTrue(any(str(stub) in issue and 'claude-code' in issue and 'stub' in issue for issue in data['diagnostics']))
+
+    def test_package_versions_are_not_duplicates(self):
+        root = 'AppData/Local/pnpm/store/v11/links/@/gentle-pi'
+        self.skill('gentle-ui-design', root=root + '/old/hash/node_modules/gentle-pi/skills')
+        self.skill('gentle-ui-design', root=root + '/new/hash/node_modules/gentle-pi/skills')
+        dep = next(d for d in self.data('status', '--dry-run')['deps'] if d['name'] == 'gentle-ui-design')
+        self.assertEqual(dep['versions_found'], 2)
+        self.assertNotIn('duplicate', dep['issues'])
+
+    def test_external_missing_discovery_is_informational(self):
+        self.skill('visualization')
+        data = self.data('doctor', '--dry-run', code=1)
+        dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+        self.assertFalse(dep['native_discovery']['claude-code'])
+        self.assertFalse(any('visualization: missing claude-code discovery' in d for d in data['diagnostics']))
+
+    def test_project_tools_and_playwright_mcp(self):
+        default = self.data('status', '--dry-run')
+        tools = {t['name']: t for t in default['tools']}
+        self.assertEqual(tools['@playwright/test']['status'], 'project-level (checked per project)')
+        self.assertIn('playwright', tools)
+        project = self.home / 'project'
+        project.mkdir()
+        (project / 'package.json').write_text(json.dumps({'devDependencies': {'@playwright/test': '1'}}), encoding='utf-8')
+        selected = self.data('status', '--dry-run', '--project', str(project))
+        self.assertEqual(next(t for t in selected['tools'] if t['name'] == '@playwright/test')['status'], 'configured')
 
     def test_mcp_keys_only_and_disabled_probes(self):
         p = self.home / '.pi/agent/mcp.json'
