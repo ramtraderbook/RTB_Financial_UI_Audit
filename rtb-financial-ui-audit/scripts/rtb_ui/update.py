@@ -70,11 +70,15 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     item['status'] = 'planned'
                     continue
                 candidates = set()
+                patterns = set()
                 for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
                     for alias in [name] + dep.get('aliases', []):
                         expanded = api['expand_path'](template.replace('{name}', alias), home)
-                        if expanded and not glob.has_magic(expanded):
-                            candidates.add(Path(expanded))
+                        if expanded:
+                            patterns.add(expanded)
+                            if not glob.has_magic(expanded):
+                                candidates.add(Path(expanded))
+                candidates.update(Path(p) for pattern in patterns for p in glob.glob(pattern))
                 existed = {p for p in candidates if os.path.lexists(p)}
                 manager_lock = home / '.agents/.skill-lock.json'
                 original_lock = manager_lock.read_bytes() if manager_lock.is_file() else None
@@ -89,7 +93,17 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                              and name in new_lock and all(installed['agents'][agent]['visible'] for agent in agents))
                 except Exception:
                     valid = False
+                if valid:
+                    try:
+                        api['record_baseline'](state, name, installed['hash'])
+                        state.pop('last_check', None)
+                        api['write_state'](state_dir, state)
+                    except Exception:
+                        valid = False
+                        state = api['read_json'](state_dir / 'state.json', {})
+                        baselines = state.setdefault('baselines', {})
                 if not valid:
+                    candidates.update(Path(p) for pattern in patterns for p in glob.glob(pattern))
                     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
                     quarantine = state_dir / 'backups' / 'rejected-installs' / stamp
                     for index, path in enumerate(sorted(candidates - existed, key=str)):
@@ -109,9 +123,6 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                         item.update(warning_lines=warnings, warning_markers=warning_markers)
                     failed = True
                 else:
-                    api['record_baseline'](state, name, installed['hash'])
-                    state.pop('last_check', None)
-                    api['write_state'](state_dir, state)
                     item['status'] = 'installed'
                     updated = True
                 api['append_log'](state_dir, name, item['status'], datetime.datetime.now(datetime.timezone.utc).isoformat())
@@ -130,6 +141,9 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
             available = status.get(name, 'unknown')
             if available != 'update_available':
                 item.update(status='skipped', reason=available)
+                continue
+            if offline:
+                item.update(status='skipped', reason='offline')
                 continue
             command = ['npx', 'skills@latest', 'update', name, '-g', '-y']
             item['command'] = command

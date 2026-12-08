@@ -102,9 +102,14 @@ def update_all(dry_run=False, offline=False, force=False, *, api):
         if copy_problems or not valid:
             for dep, target, _, backup, stamp, _ in backups:
                 api['restore_backup'](backup, target)
-                api['append_log'](state_dir, dep['name'], 'update_all_failed', stamp)
+                try:
+                    api['append_log'](state_dir, dep['name'], 'update_all_failed', stamp)
+                except Exception:
+                    pass
             if original_lock is not None:
                 original_lock_path.write_bytes(original_lock)
+            elif os.path.lexists(original_lock_path):
+                original_lock_path.unlink()
             for item in result['skills']:
                 item['validation'] = 'restored'
             if warnings:

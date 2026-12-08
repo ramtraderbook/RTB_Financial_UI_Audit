@@ -2,6 +2,36 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_new_lock_removed_on_failed_global_update(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.unlink()
+        def runner(command):
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, 'run_command', side_effect=runner), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update-all', '--json'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (1, '', 'failed'))
+        self.assertFalse(lock.exists())
+
+    def test_rollback_continues_when_logging_fails(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        other = self.home / '.agents/skills/visualization/SKILL.md'
+        other_before = other.read_bytes()
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('broken', encoding='utf-8')
+            other.write_text('broken', encoding='utf-8')
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'append_log', side_effect=OSError('log failed')), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update-all', '--json'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (1, '', 'failed'))
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(other.read_bytes(), other_before)
+        self.assertEqual(lock.read_bytes(), before)
+
     def test_refused_global_update_preserves_baseline_bytes(self):
         path = self.home / 'state/state.json'
         data = json.loads(path.read_text(encoding='utf-8'))

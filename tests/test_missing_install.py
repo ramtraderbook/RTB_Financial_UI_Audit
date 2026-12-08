@@ -2,6 +2,39 @@ from helpers import *
 
 
 class MissingInstallTests(unittest.TestCase):
+    def test_rejected_install_quarantines_new_wildcard_matches(self):
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['candidate_locations'].append('~/wild/*/{name}')
+        module.MANIFEST.write_text(json.dumps(manifest), encoding='utf-8')
+        new = self.home / 'wild/new/visualization'
+        def runner(command):
+            new.mkdir(parents=True)
+            (new / 'SKILL.md').write_text('bad', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (1, 'failed'))
+        self.assertFalse(new.exists())
+        self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
+
+    def test_state_write_failure_rolls_back_first_install(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        target = self.home / '.agents/skills/visualization'
+        copy = self.home / '.claude/skills/visualization'
+        def runner(command):
+            for path in (target, copy):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            lock.write_text(json.dumps({'skills': {'visualization': {}}}), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'write_state', side_effect=OSError('state failed')):
+            code, result = self.execute_update()
+        self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (1, 'failed'))
+        self.assertFalse(target.exists())
+        self.assertFalse(copy.exists())
+        self.assertEqual(lock.read_bytes(), before)
+
     def setUp(self):
         CheckFixture.setUp(self)
         manifest = module.read_json(module.MANIFEST, {})
