@@ -1,4 +1,5 @@
 from helpers import *
+from http.client import IncompleteRead
 
 
 class ManagerParserTests(unittest.TestCase):
@@ -147,6 +148,81 @@ sys.exit(m.main(sys.argv[2:]))
             self.assertTrue(data['offline'])
             self.assertIn('offline', data['message'].lower())
             self.assertEqual(fetch.call_count, 1)
+
+    def test_cache_strategy_and_legacy_entries(self):
+        output = 'Checking skills from source: owner/repo\n↑ visualization has an update\n'
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'old'}]}
+        with mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], 1, output, '')), mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+            module.check_updates(save_cache=True)
+            result = module.check_updates(max_age=10, use_manager=False)
+            self.assertFalse(result['reused'])
+            self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['update_status'], 'up_to_date')
+            self.assertEqual(fetch.call_count, 1)
+            state_path = self.home / 'state/state.json'
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+            state['last_check'].pop('strategy', None)
+            state_path.write_text(json.dumps(state), encoding='utf-8')
+            result = module.check_updates(max_age=10, use_manager=False)
+            self.assertFalse(result['reused'])
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_positive_manager_count_without_details_falls_back(self):
+        output = 'Checking skills from source: owner/repo\n2 skill(s) can be updated\n'
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}
+        with mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], 0, output, '')), mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+            result = self.run_check('--dry-run')
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual((item['check_method'], item['update_status']), ('github', 'update_available'))
+        fetch.assert_called_once_with('owner/repo')
+
+    def test_root_skill_uses_top_level_sha(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['visualization']['skillPath'] = 'SKILL.md'
+        data['skills']['design-review']['skillPath'] = './SKILL.md'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value={'sha': 'same', 'tree': []}):
+            result = self.run_check('--dry-run')
+        deps = {d['name']: d for d in result['deps']}
+        self.assertEqual(deps['visualization']['update_status'], 'up_to_date')
+        self.assertEqual(deps['design-review']['update_status'], 'update_available')
+
+    def test_incomplete_read_does_not_stop_other_repositories(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['source'] = 'other/repo'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        def fetch(source):
+            if source == 'owner/repo':
+                raise IncompleteRead(b'partial')
+            return {'tree': [{'path': 'skills/d', 'type': 'tree', 'sha': 'old'}]}
+        with mock.patch.object(module, 'fetch_tree', side_effect=fetch) as mocked:
+            result = self.run_check('--dry-run')
+        deps = {d['name']: d for d in result['deps']}
+        self.assertTrue(result['offline'])
+        self.assertEqual(deps['visualization']['update_status'], 'unknown')
+        self.assertEqual(deps['design-review']['update_status'], 'up_to_date')
+        self.assertEqual(mocked.call_count, 2)
+
+    def test_transient_failure_is_not_reused(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'old'}]}
+        with mock.patch.object(module, 'fetch_tree', side_effect=[OSError('temporary'), tree]) as fetch:
+            first = self.run_check('--save-cache')
+            self.assertTrue(first['offline'])
+            second = self.run_check('--max-age', '10')
+            self.assertFalse(second['reused'])
+            self.assertEqual(next(d for d in second['deps'] if d['name'] == 'visualization')['update_status'], 'up_to_date')
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_cache_hit_has_no_manager_exit_code(self):
+        output = 'Checking skills from source: owner/repo\n↑ visualization has an update\n'
+        with mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], 1, output, '')) as manager:
+            first = self.run_check('--save-cache')
+            second = self.run_check('--max-age', '10')
+        self.assertEqual(first['manager_exit_code'], 1)
+        self.assertTrue(second['reused'])
+        self.assertIsNone(second['manager_exit_code'])
+        manager.assert_called_once()
 
     def test_check_cache_invalidated_by_lock_change(self):
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}

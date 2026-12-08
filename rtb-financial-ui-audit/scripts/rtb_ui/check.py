@@ -1,6 +1,7 @@
 """Manager-first upstream update checks."""
 import datetime
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -48,8 +49,9 @@ def trusted_manager_results(result):
     if result is None or result.returncode not in (0, 1):
         return set(), set()
     sources, updates = parse_manager_check(result.stdout)
-    signal = updates or re.search(r'(?im)^\s*(?:\d+\s+skill\(s\) can be updated\b|.*\bup[ -]to[ -]date\b)', result.stdout)
-    if not signal or re.search(r'(?im)^\s*(?:fatal|error)\b', result.stderr):
+    count = re.search(r'(?im)^\s*(\d+)\s+skill\(s\) can be updated\b', result.stdout)
+    signal = updates or count or re.search(r'(?im)^\s*.*\bup[ -]to[ -]date\b', result.stdout)
+    if (count and int(count.group(1)) > 0 and not updates) or not signal or re.search(r'(?im)^\s*(?:fatal|error)\b', result.stderr):
         return set(), set()
     return sources, updates
 
@@ -83,11 +85,14 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
         lock_digest = hashlib.sha256(lock_path.read_bytes()).hexdigest()
     except OSError:
         lock_digest = None
-    if max_age is not None and not offline and isinstance(cached, dict) and cached.get('lock_digest') == lock_digest:
+    strategy = 'manager' if use_manager else 'github'
+    if (max_age is not None and not offline and isinstance(cached, dict)
+            and cached.get('lock_digest') == lock_digest and cached.get('strategy') == strategy
+            and not cached.get('offline')):
         try:
             age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
             if 0 <= age <= max_age * 60:
-                return {'manager_exit_code': None, **cached, 'reused': True}
+                return {**cached, 'manager_exit_code': None, 'reused': True}
         except (KeyError, TypeError, ValueError):
             pass
     manifest = read_json(manifest_path, {})
@@ -124,22 +129,22 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, 
                 if source not in trees:
                     try:
                         trees[source] = fetch_fn(source)
-                    except (OSError, ValueError, TypeError):
+                    except (OSError, EOFError, http.client.HTTPException, ValueError, TypeError):
                         trees[source] = None
                 tree = trees[source]
                 if tree is None:
                     unavailable = True
                 else:
                     folder = str(PurePosixPath(skill_path).parent)
-                    match = next((node for node in tree.get('tree', []) if node.get('type') == 'tree' and node.get('path') == folder), None)
+                    match = tree if folder in ('', '.') else next((node for node in tree.get('tree', []) if node.get('type') == 'tree' and node.get('path') == folder), None)
                     if match and match.get('sha'):
                         item['update_status'] = 'up_to_date' if match['sha'] == old_hash else 'update_available'
         entries.append(item)
-    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
+    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest, 'strategy': strategy,
               'manager_exit_code': manager_result.returncode if manager_result is not None else None,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
-    if save_cache and not dry_run and not offline:
+    if save_cache and not dry_run and not unavailable:
         state['last_check'] = result
         write_state(state_dir, state)
     return result
