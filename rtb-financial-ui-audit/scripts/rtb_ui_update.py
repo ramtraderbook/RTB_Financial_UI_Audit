@@ -123,6 +123,20 @@ def main(argv=None):
     rollback_parser.add_argument('dep', nargs='?', help='dependency to restore; omit to list backups')
     rollback_parser.add_argument('--to', metavar='TIMESTAMP', help='restore a specific backup')
     args = parser.parse_args(argv)
+    supported = {
+        'json': set(('status', 'doctor', 'check', 'update', 'update-all', 'install', 'uninstall', 'rollback')),
+        'dry_run': set(('status', 'doctor', 'check', 'update', 'update-all', 'install', 'uninstall', 'rollback')),
+        'offline': set(('status', 'doctor', 'check', 'update', 'update-all')),
+        'project': set(('status', 'doctor')),
+        'no_probes': set(('status', 'doctor')),
+        'max_age': set(('check', 'update')),
+        'policy': set(('update', 'update-all')),
+    }
+    for option, commands in supported.items():
+        if hasattr(args, option) and args.command not in commands:
+            parser.error(f"--{option.replace('_', '-')} is not supported for {args.command}")
+    if getattr(args, 'policy', None) == 'check-only' and getattr(args, 'force', False):
+        parser.error('--force is not supported with --policy check-only')
     if getattr(args, 'max_age', 0) < 0:
         parser.error('--max-age must not be negative')
     if args.command in ('install', 'uninstall'):

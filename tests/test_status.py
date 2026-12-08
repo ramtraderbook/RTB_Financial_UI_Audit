@@ -47,6 +47,26 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)
 
+    def test_upstream_directory_aliases_are_discovered(self):
+        for alias in ('minimalist-skill', 'taste-skill'):
+            self.skill(alias)
+        deps = {d['name']: d for d in self.data('status', '--dry-run')['deps']}
+        for name, alias in (('minimalist-ui', 'minimalist-skill'), ('design-taste-frontend', 'taste-skill')):
+            self.assertEqual(deps[name]['status'], 'ok')
+            self.assertEqual(deps[name]['resolved_path'], str((self.home / '.agents/skills' / alias).resolve()))
+            self.assertTrue(deps[name]['native_discovery']['codex'])
+
+    def test_explicit_and_implicit_project_share_package_scope(self):
+        (self.home / '.git').mkdir()
+        package = self.home / 'frontend/package.json'
+        package.parent.mkdir()
+        package.write_text(json.dumps({'devDependencies': {'@playwright/test': '1'}}), encoding='utf-8')
+        implicit = self.data('status', '--dry-run')
+        explicit = self.data('status', '--dry-run', '--project', str(self.home))
+        self.assertEqual(explicit['package_json_paths'], ['frontend/package.json'])
+        self.assertEqual(explicit['package_json_paths'], implicit['package_json_paths'])
+        self.assertEqual(explicit['tools'], implicit['tools'])
+
     def test_tracked_non_manifest_baseline_created_once_by_status_and_doctor(self):
         skill = self.skill('custom-skill')
         lock = self.home / '.agents/.skill-lock.json'

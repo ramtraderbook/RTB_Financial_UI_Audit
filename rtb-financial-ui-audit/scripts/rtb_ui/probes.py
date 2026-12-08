@@ -32,18 +32,17 @@ def mcp_json_status(path, name):
 def project_inventory(project=None):
     if project is not None:
         root = Path(project).expanduser().resolve()
-        candidates = [root / 'package.json']
     else:
         cwd = Path.cwd().resolve()
         root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), None)
         if root is None:
             return None, []
-        try:
-            children = sorted((p for p in root.iterdir() if not p.name.startswith('.')
-                               and p.name != 'node_modules' and p.is_dir() and not p.is_symlink()), key=lambda p: p.name)[:50]
-        except OSError:
-            children = []
-        candidates = [root / 'package.json'] + [p / 'package.json' for p in children]
+    try:
+        children = sorted((p for p in root.iterdir() if not p.name.startswith('.')
+                           and p.name != 'node_modules' and p.is_dir() and not p.is_symlink()), key=lambda p: p.name)[:50]
+    except OSError:
+        children = []
+    candidates = [root / 'package.json'] + [p / 'package.json' for p in children]
     return root, [p for p in candidates if p.is_file()]
 
 
