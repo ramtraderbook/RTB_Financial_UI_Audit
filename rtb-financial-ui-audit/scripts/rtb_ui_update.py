@@ -248,7 +248,7 @@ def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
 
 def write_state(state_dir, state):
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / 'state.json').write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    (state_dir / 'state.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(state, indent=2, sort_keys=True)) + '\n', encoding='utf-8')
 
 
 def record_baseline(state, name, digest):
@@ -466,6 +466,9 @@ class CommandResult(int):
         return value
 
 
+QUERY_SECRET_PATTERN = re.compile(r'(?i)([?&](?:auth|token|access_token|key|sig|password)=)[^&#\s"\']*')
+
+
 SECRET_PATTERN = re.compile(r'(?i)bearer\s+\S+|(?:key|token|password)\s*=\s*\S+|(?:ghp_|gho_|github_pat_|sk-)[A-Za-z0-9_\-]+|[A-Za-z0-9_+/=-]{20,}')
 
 
@@ -484,7 +487,7 @@ def run_command(command):
         matches = marker.findall(line)
         if matches:
             markers.update(m.lower() for m in matches)
-            lines.append(secret.sub('[REDACTED]', line)[:200])
+            lines.append(secret.sub('[REDACTED]', QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', line))[:200])
     return CommandResult(result.returncode, lines, sorted(markers))
 
 
@@ -581,6 +584,7 @@ def redact_lock_entry(value, key=''):
         return [redact_lock_entry(v) for v in value]
     if isinstance(value, str):
         value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
+        value = QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', value)
         if key not in ('commit', 'skillFolderHash'):
             value = SECRET_PATTERN.sub('[REDACTED]', value)
     return value
@@ -604,7 +608,7 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
              if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
-    (backup / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+    (backup / 'metadata.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(metadata, indent=2)) + '\n', encoding='utf-8')
     return backup, stamp
 
 
@@ -1034,6 +1038,14 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
             or not (chosen / 'copies' / str(index)).is_dir()
             for index, value in enumerate(copies)):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
+    links = metadata.get('links', [])
+    if not isinstance(links, list) or any(
+            not isinstance(link, dict) or not isinstance(link.get('path'), str)
+            or not isinstance(link.get('target'), str) or not Path(link['path']).is_absolute()
+            or Path(link['path']).name != name or Path(link['path']).parent.resolve() not in roots
+            or not same_real_path(link['target'], target)
+            for link in links):
+        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
     if dry_run:
         return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}
     lock_path = maintenance_lock(state_dir)
@@ -1049,9 +1061,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         else:
             backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         try:
-            restore_skill(chosen / 'skill', target)
-            for index, value in enumerate(copies):
-                restore_skill(chosen / 'copies' / str(index), Path(value))
+            restore_backup(chosen, target)
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
         except (OSError, ValueError):
@@ -1066,6 +1076,8 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         lock_file = home / '.agents/.skill-lock.json'
         lock_data = read_json(lock_file, {})
         saved_entry = read_json(chosen / 'lock-entry.json', {})
+        if not (chosen / 'lock-entry.json').exists():
+            saved_entry = {key: metadata[key] for key in ('skillFolderHash', 'commit') if metadata.get(key) is not None}
         if isinstance(saved_entry, dict) and saved_entry:
             current_entry = lock_data.setdefault('skills', {}).setdefault(name, {})
             for key, value in saved_entry.items():
