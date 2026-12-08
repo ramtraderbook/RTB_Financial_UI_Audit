@@ -17,6 +17,8 @@ Reuse a recent verifiable result in the same session if applicable; otherwise:
 10. Refresh registry when appropriate.
 11. Record actual versions, hashes, sources, status and limitations.
 
+Skills CLI may install independent per-agent copies. Identical copies are informational in status; divergent copies and stubs require attention and block updates. After an update, copies are rehashed and an unrefreshed copy is reported without deleting it; inspect the retained backup and resolve the divergence before further maintenance.
+
 ## Decision and safety gates
 
 1. Run `status --json` (or `doctor`) first, then `check`; use `--dry-run` to preview.

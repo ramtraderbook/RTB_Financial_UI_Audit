@@ -1,3 +1,6 @@
+import contextlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -5,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'rtb-financial-ui-audit/scripts/rtb_ui_update.py'
 NAMES = ['gentle-ui-design', 'impeccable-design-polish', 'web-design-guidelines', 'minimalist-ui', 'design-review', 'design-taste-frontend', 'ui-ux-pro-max', 'visualization']
@@ -124,6 +128,60 @@ class StatusTests(unittest.TestCase):
             config.write_text(json.dumps({'mcpServers': {'chrome-devtools': {}}}), encoding='utf-8')
         data = self.data('doctor', '--dry-run')
         self.assertEqual(data['diagnostics'], [])
+
+    def test_identical_agent_copy_is_informational(self):
+        for name in NAMES + ['rtb-financial-ui-audit']:
+            self.skill(name)
+        copy = self.skill('visualization', root='.claude/skills')
+        self.skill('rtb-financial-ui-audit', root='.claude/skills')
+        for root in ('.pi/agent', '.gentle-shell/agent'):
+            config = self.home / root / 'mcp.json'
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({'mcpServers': {'chrome-devtools': {}}}), encoding='utf-8')
+        data = self.data('doctor', '--dry-run')
+        dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+        self.assertEqual(dep['issues'], [])
+        self.assertEqual(dep['agent_copies'], [{'path': str(copy), 'agent': 'claude-code', 'identical': True}])
+        self.assertFalse(any('visualization:' in d for d in data['diagnostics']))
+        result = subprocess.run([sys.executable, str(SCRIPT), 'status', '--dry-run'], env=self.env, cwd=self.home, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, '')
+        self.assertIn('1 identical agent copy', result.stdout)
+
+    def test_divergent_agent_copy_is_diagnosed(self):
+        self.skill('visualization')
+        copy = self.skill('visualization', root='.claude/skills', desc='Different')
+        data = self.data('doctor', '--dry-run', code=1)
+        dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+        self.assertIn('divergent', dep['issues'])
+        self.assertEqual(dep['agent_copies'], [{'path': str(copy), 'agent': 'claude-code', 'identical': False}])
+        self.assertTrue(any(str(copy) in d and 'claude-code' in d and 'divergent' in d for d in data['diagnostics']))
+
+    def test_update_identical_agent_copy_and_postvalidation(self):
+        spec = importlib.util.spec_from_file_location('copy_update_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        canonical = self.skill('visualization')
+        copy = self.skill('visualization', root='.claude/skills')
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.write_text(json.dumps({'skills': {'visualization': {'source': 'atlassian-labs/data-visualization-skill', 'skillFolderHash': 'old', 'skillPath': 'skills/v/SKILL.md'}}}), encoding='utf-8')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            module.collect(no_probes=True)
+            tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}
+            def run(command):
+                (canonical / 'SKILL.md').write_text((canonical / 'SKILL.md').read_text(encoding='utf-8') + 'updated\n', encoding='utf-8')
+                return 0
+            output, error = io.StringIO(), io.StringIO()
+            with mock.patch.object(module, 'fetch_tree', return_value=tree), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main(['update', '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(error.getvalue(), '')
+            item = next(d for d in json.loads(output.getvalue())['deps'] if d['name'] == 'visualization')
+            self.assertEqual(item['status'], 'failed')
+            self.assertIn('divergent', item['reason'])
+            self.assertIn(str(copy), item['reason'])
+            self.assertIn('claude-code', item['reason'])
+            self.assertTrue(copy.is_dir())
 
     def test_hash_scope_is_reported(self):
         self.skill('visualization')

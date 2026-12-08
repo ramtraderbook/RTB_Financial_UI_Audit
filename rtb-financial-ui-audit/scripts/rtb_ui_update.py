@@ -145,10 +145,8 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
     if not locations:
         issues.append('missing')
     comparable = [loc for loc in locations if 'node_modules' not in Path(loc['path']).parts]
-    if len({loc['resolved_path'] for loc in comparable}) > 1:
-        issues.append('duplicate')
-        if len({loc['hash'] for loc in comparable if loc['hash']}) > 1:
-            issues.append('divergent')
+    if len({loc['hash'] for loc in comparable if loc['hash']}) > 1:
+        issues.append('divergent')
     selected = locations[0] if locations else None
     digest = selected['hash'] if selected else None
     modified = bool(digest and name in baselines and baselines[name] != digest)
@@ -166,6 +164,11 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
               'hash': digest, 'hash_scope': 'Excludes .git, credential-like files and symlinked files',
               'locally_modified': modified, 'locations': locations,
               'agents': agent_visibility(name, aliases, manifest, home), 'issues': issues}
+    result['agent_copies'] = [
+        {'path': loc['path'], 'agent': agent, 'identical': bool(digest and loc['hash'] == digest)}
+        for loc in comparable if selected and loc['resolved_path'] != selected['resolved_path']
+        for agent, visibility in result['agents'].items() if loc['path'] in visibility['locations']
+    ]
     result['native_discovery'] = {agent: visibility['visible'] for agent, visibility in result['agents'].items()}
     return result
 
@@ -441,6 +444,20 @@ def append_log(state_dir, name, status, stamp):
         stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': status}) + '\n')
 
 
+def divergent_copies(info, target):
+    """Re-hash each previously discovered independent agent copy after an update."""
+    digest = content_hash(target)
+    problems = []
+    for copy in info['agent_copies']:
+        try:
+            path = Path(copy['path'])
+            if not path.is_dir() or content_hash(path) != digest:
+                problems.append(f"{copy['agent']} divergent copy at {path}")
+        except OSError:
+            problems.append(f"{copy['agent']} divergent or unreadable copy at {copy['path']}")
+    return problems
+
+
 def update_dependencies(dry_run=False, offline=False, max_age=None):
     home = user_home()
     state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
@@ -494,9 +511,14 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             try:
                 code = run_command(command)
                 valid = code == 0 and not frontmatter(target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+                copy_problems = divergent_copies(info, target) if valid else []
             except (OSError, ValueError):
                 valid = False
-            if not valid:
+                copy_problems = []
+            if copy_problems:
+                item.update(status='failed', reason='; '.join(copy_problems), backup=str(backup))
+                failed = True
+            elif not valid:
                 shutil.rmtree(target)
                 shutil.copytree(backup / 'skill', target, symlinks=True)
                 original_lock_path.write_bytes(original_lock)
@@ -578,15 +600,22 @@ def update_all(dry_run=False, offline=False):
             target = Path(info['resolved_path'])
             expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
             backup, stamp = backup_skill(state_dir, dep['name'], target, info, entry)
-            backups.append((dep, target, expected, backup, stamp))
+            backups.append((dep, target, expected, backup, stamp, info))
         try:
             valid = run_command(command) == 0
-            for dep, target, expected, _, _ in backups:
+            for dep, target, expected, _, _, _ in backups:
                 valid = valid and not frontmatter(target, dep['name'], dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+            copy_problems = [f"{dep['name']}: {problem}" for dep, target, _, _, _, info in backups for problem in divergent_copies(info, target)] if valid else []
         except (OSError, ValueError):
             valid = False
+            copy_problems = []
+        if copy_problems:
+            for dep, _, _, _, stamp, _ in backups:
+                append_log(state_dir, dep['name'], 'update_all_failed', stamp)
+            result.update(status='failed', message='; '.join(copy_problems))
+            return 1, result
         if not valid:
-            for dep, target, _, backup, stamp in backups:
+            for dep, target, _, backup, stamp, _ in backups:
                 if target.exists():
                     shutil.rmtree(target)
                 shutil.copytree(backup / 'skill', target, symlinks=True)
@@ -595,7 +624,7 @@ def update_all(dry_run=False, offline=False):
                 original_lock_path.write_bytes(original_lock)
             result.update(status='failed', message='Global update failed; managed backups restored.')
             return 1, result
-        for dep, target, _, _, stamp in backups:
+        for dep, target, _, _, stamp, _ in backups:
             baselines[dep['name']] = content_hash(target)
             append_log(state_dir, dep['name'], 'updated_all', stamp)
         state['baselines'] = baselines
@@ -747,7 +776,9 @@ def main(argv=None):
         print(json.dumps(data, indent=2))
     else:
         for dep in data['deps']:
-            print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}")
+            count = sum(copy['identical'] for copy in dep['agent_copies'])
+            copies = f" ({count} identical agent {'copy' if count == 1 else 'copies'})" if count else ''
+            print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}{copies}")
         for tool in data['tools']:
             availability = tool.get('status') or ', '.join(f'{agent}={status}' for agent, status in tool['agents'].items())
             print(f"{tool['name']:<28} {availability}")
