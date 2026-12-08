@@ -118,10 +118,50 @@ class InstallTests(unittest.TestCase):
         import subprocess
         result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(SCRIPT.parent.parent)], capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        code, result = self.run_cli('install')
-        self.assertEqual(code, 0)
-        self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(link)), 'unchanged')
+        with mock.patch.object(os.path, 'isjunction', None, create=True):
+            code, result = self.run_cli('install')
+            self.assertEqual(code, 0)
+            self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(link)), 'unchanged')
+            self.assertEqual(self.run_cli('uninstall')[0], 0)
+            self.assertFalse(link.exists())
+
+    def test_foreign_content_mentioning_target_is_not_owned(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'# user wrapper mentions {SCRIPT.parent / "rtb-ui-update.sh"}\n'.encode()
+        shim.write_bytes(original)
         self.assertEqual(self.run_cli('uninstall')[0], 0)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertEqual(self.run_cli('install')[0], 1)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertEqual(self.run_cli('install', '--force')[0], 0)
+        self.assertEqual(next((self.home / 'state/backups/shims').glob('*/rtb-ui-update')).read_bytes(), original)
+
+    def test_generated_shim_runs_bash_and_survives_apostrophe(self):
+        from rtb_ui import install
+        target = self.home / "owner's checkout" / 'rtb-ui-update.sh'
+        content = install.shell_shim(target).encode()
+        self.assertTrue(install.shim_owned(content, target))
+        self.assertEqual(self.run_cli('install')[0], 0)
+        self.assertIn('exec bash ', (self.home / 'bin/rtb-ui-update').read_text())
+
+    def test_update_does_not_modify_hardlinked_file(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        shim.write_bytes(original)
+        other = self.home / 'other'
+        os.link(shim, other)
+        self.assertEqual(self.run_cli('install')[0], 0)
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_default_refresh_callable(self):
+        from rtb_ui import install
+        with mock.patch.object(install.shutil, 'which', return_value='gentle-ai'), mock.patch.object(install.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            code, result = install.install_skill()
+        self.assertEqual(code, 0)
+        self.assertEqual(result['registry_refresh'], 'ok')
 
     def test_refresh(self):
         with mock.patch.object(module.shutil, 'which', return_value='gentle-ai'), mock.patch.object(module, 'run_command', return_value=0) as runner:

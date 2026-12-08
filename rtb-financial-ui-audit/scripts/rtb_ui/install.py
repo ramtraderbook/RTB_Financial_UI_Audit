@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 
 from .paths import MANIFEST, expand_path, same_real_path, user_home
 from .state import read_json
@@ -22,19 +24,45 @@ def create_discovery_link(path, target):
             raise OSError('junction creation failed')
 
 
+def is_junction(path):
+    check = getattr(os.path, 'isjunction', None)
+    if check is not None:
+        return check(path)
+    try:
+        info = os.lstat(path)
+        return bool(getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)) and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def shell_shim(target, generated=True):
+    quoted = shlex.quote(str(target))
+    if os.name == 'nt':
+        quoted = '"$(cygpath -u ' + quoted + ')"'
+    marker = '# rtb-ui-update shim (generated)\n' if generated else ''
+    return '#!/usr/bin/env bash\n' + marker + 'exec ' + ('bash ' if generated else '') + quoted + ' "$@"\n'
+
+
 def shim_owned(content, target):
     try:
         text = content.decode('utf-8')
     except UnicodeDecodeError:
         return False
     target = str(target)
-    variants = [target, target.replace('\\', '/')]
-    if os.name == 'nt' and len(target) >= 3 and target[1:3] == ':\\':
-        variants.append('/' + target[0] + target[2:].replace('\\', '/'))
+    if target.lower().endswith('.cmd'):
+        templates = ['@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "' + target + '" %*\r\n',
+                     '@echo off\r\ncall "' + target + '" %*\r\n', 'call "' + target + '" %*\r\n']
+    else:
+        text = text.replace('\r\n', '\n')
+        variants = [target, target.replace('\\', '/')]
+        if os.name == 'nt' and len(target) >= 3 and target[1:3] == ':\\':
+            variants.append('/' + target[0].lower() + target[2:].replace('\\', '/'))
+        templates = [shell_shim(target), shell_shim(target, False)]
+        templates += ['#!/bin/bash\nexec bash "' + value + '" "$@"\n' for value in variants]
     if os.name == 'nt':
         text = text.casefold()
-        variants = [value.casefold() for value in variants]
-    return any(value in text for value in variants)
+        templates = [item.casefold() for item in templates]
+    return text in templates
 
 
 def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, bin_dir=None, *, manifest_path=MANIFEST, run_fn=None):
@@ -48,17 +76,14 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
     roots = [Path(expand_path(root, home)) for root in roots] + [Path(p).expanduser() for p in (agent_dirs or [])]
     links = list(dict.fromkeys(root.absolute() / name for root in roots))
     bindir = Path(bin_dir).expanduser().absolute() if bin_dir else home / 'bin'
-    shell_target = shlex.quote(str(canonical / 'scripts/rtb-ui-update.sh'))
-    if os.name == 'nt':
-        shell_target = '"$(cygpath -u ' + shell_target + ')"'
-    shell = '#!/usr/bin/env bash\nexec ' + shell_target + ' "$@"\n'
+    shell = shell_shim(canonical / 'scripts/rtb-ui-update.sh')
     shims = {bindir / 'rtb-ui-update': shell.encode('utf-8')}
     if os.name == 'nt':
-        shims[bindir / 'rtb-ui-update.cmd'] = ('@echo off\r\ncall "' + str(canonical / 'scripts/rtb-ui-update.cmd') + '" %*\r\n').encode('utf-8')
+        shims[bindir / 'rtb-ui-update.cmd'] = ('@echo off\r\nREM rtb-ui-update shim (generated)\r\ncall "' + str(canonical / 'scripts/rtb-ui-update.cmd') + '" %*\r\n').encode('utf-8')
     actions = []
     failed = False
     for path in links:
-        link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
+        link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
         ours = link and same_real_path(path, canonical)
         if uninstall:
@@ -73,7 +98,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         if status in ('linked', 'removed'):
             try:
                 if link:
-                    if getattr(os.path, 'isjunction', lambda _: False)(path):
+                    if is_junction(path):
                         os.rmdir(path)
                     else:
                         path.unlink()
@@ -82,7 +107,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():
-        link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
+        link = path.is_symlink() or is_junction(path)
         exists = link or path.exists()
         try:
             existing = path.read_bytes() if exists and not link and path.is_file() else None
@@ -108,9 +133,17 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     shutil.copy2(path, backup / path.name)
                     actions[-1]['backup'] = str(backup / path.name)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-                if path.suffix != '.cmd':
-                    path.chmod(0o755)
+                temp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                        temp_path = Path(temp.name)
+                        temp.write(content)
+                    if path.suffix != '.cmd':
+                        temp_path.chmod(0o755)
+                    os.replace(temp_path, path)
+                finally:
+                    if temp_path is not None and temp_path.exists():
+                        temp_path.unlink()
         except OSError as exc:
             actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
     on_path = any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(bindir)) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
@@ -118,7 +151,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
     refresh = 'not run'
     if not uninstall and not dry_run and not failed and shutil.which('gentle-ai'):
         try:
-            refresh = 'ok' if run_fn(['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
+            runner = run_fn or (lambda args: subprocess.run(args, check=False).returncode)
+            refresh = 'ok' if runner(['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
         except OSError:
             refresh = 'failed'
     return (1 if failed else 0), {'actions': actions, 'warning': warning, 'registry_refresh': refresh,
