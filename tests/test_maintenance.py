@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import time
 import tempfile
 import unittest
 from unittest import mock
@@ -180,6 +182,19 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(data['offline'])
             runner.assert_not_called()
 
+    def test_stale_reclamation_guard_is_self_healing(self):
+        lock = self.home / 'state/lock'
+        guard = self.home / 'state/lock.reclaim'
+        lock.write_text('{}', encoding='utf-8')
+        guard.write_text('{}', encoding='utf-8')
+        os.utime(lock, (time.time() - 7300, time.time() - 7300))
+        os.utime(guard, (time.time() - 7300, time.time() - 7300))
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command'):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        self.assertFalse(guard.exists())
+        self.assertFalse(lock.exists())
+
     def test_stale_lock_is_reclaimed(self):
         import time
         lock = self.home / 'state/lock'
@@ -222,6 +237,96 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(extra.read_text(encoding='utf-8'), 'reference')
             self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
 
+    def test_update_all_backs_up_before_global_command_and_dry_run(self):
+        (self.home / '.agents/skills/manual-skill').mkdir()
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['other-manager'] = {'sourceType': 'local'}
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        def execute(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = module.main(['update-all', '--json', *args])
+            return code, json.loads(output.getvalue())
+        def runner(command):
+            self.assertEqual(command, ['npx', 'skills@latest', 'update', '-g', '-y'])
+            self.assertEqual(len(list((self.home / 'state/backups/design-review').iterdir())), 1)
+            (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, data = execute('--dry-run')
+            self.assertEqual(code, 0)
+            self.assertEqual(data['status'], 'planned')
+            self.assertFalse((self.home / 'state/backups').exists())
+            self.assertIn('gentle-ui-design', data['not_covered'])
+            self.assertIn('manual-skill', data['not_covered'])
+            self.assertIn('other-manager', data['not_covered'])
+            code, data = execute()
+            self.assertEqual(code, 0)
+            self.assertEqual(data['status'], 'updated')
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'Updated\n')
+
+    def test_update_all_offline_does_not_run(self):
+        output = io.StringIO()
+        with mock.patch.object(module, 'run_command') as runner, contextlib.redirect_stdout(output):
+            code = module.main(['update-all', '--json', '--offline'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'skipped')
+        runner.assert_not_called()
+        self.assertFalse((self.home / 'state/backups').exists())
+
+    def test_update_all_refuses_local_modifications_and_restores_failed_update(self):
+        def execute():
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = module.main(['update-all', '--json'])
+            return code, json.loads(output.getvalue())
+        (self.skill / 'SKILL.md').write_text(self.original + 'local\n', encoding='utf-8')
+        with mock.patch.object(module, 'run_command') as runner:
+            code, data = execute()
+            self.assertEqual(code, 1)
+            self.assertEqual(data['status'], 'needs_authorization')
+            runner.assert_not_called()
+            self.assertFalse((self.home / 'state/backups').exists())
+        (self.skill / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        def fail(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=fail):
+            code, data = execute()
+            self.assertEqual(code, 1)
+            self.assertEqual(data['status'], 'failed')
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
+    def test_rollback_list_dry_run_and_restore(self):
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        backup = next((self.home / 'state/backups/design-review').iterdir()).name
+        def rollback(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = module.main(['rollback', '--json', *args])
+            return result, json.loads(out.getvalue())
+        code, data = rollback()
+        self.assertEqual(code, 0)
+        self.assertTrue(any(x['timestamp'] == backup for x in data['backups']))
+        code, data = rollback('design-review', '--to', backup, '--dry-run')
+        self.assertEqual(code, 0)
+        self.assertEqual(data['status'], 'planned')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'Updated\n')
+        self.assertEqual(len(list((self.home / 'state/backups/design-review').iterdir())), 1)
+        code, data = rollback('design-review', '--to', backup)
+        self.assertEqual(code, 0)
+        self.assertEqual(data['status'], 'restored')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(len(list((self.home / 'state/backups/design-review').iterdir())), 2)
+        state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['baselines']['design-review'], module.content_hash(self.skill))
+
     def test_dry_run_and_lock_contention(self):
         state = self.home / 'state'
         before = (state / 'state.json').read_bytes()
@@ -235,6 +340,24 @@ class UpdateTests(unittest.TestCase):
             code, _ = self.run_update()
             self.assertEqual(code, 3)
             runner.assert_not_called()
+
+
+class WrapperTests(unittest.TestCase):
+    def test_bash_wrapper_through_external_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            link = home / 'rtb-ui-update.sh'
+            wrapper = SCRIPT.parent / 'rtb-ui-update.sh'
+            try:
+                link.symlink_to(wrapper)
+            except OSError:
+                self.skipTest('file symlinks unavailable')
+            env = os.environ.copy()
+            env.update(RTB_UI_AUDIT_USER_HOME=str(home), RTB_UI_AUDIT_HOME=str(home / 'state'), RTB_UI_AUDIT_NO_PROBES='1', PI_CODING_AGENT_DIR=str(home / 'pi'))
+            result = subprocess.run(['bash', str(link), 'status', '--json', '--dry-run', '--no-probes'], env=env, cwd=home, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('deps', json.loads(result.stdout))
+            self.assertFalse((home / 'state').exists())
 
 
 if __name__ == '__main__':

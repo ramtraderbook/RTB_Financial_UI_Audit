@@ -372,33 +372,73 @@ def run_command(command):
 def maintenance_lock(state_dir):
     state_dir.mkdir(parents=True, exist_ok=True)
     path = state_dir / 'lock'
-    for _ in range(2):
+
+    def create():
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
+            return None
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'pid': os.getpid(), 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}, stream)
+        return path
+
+    acquired = create()
+    if acquired:
+        return acquired
+    try:
+        if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
+            return None
+    except FileNotFoundError:
+        return create()
+    guard = state_dir / 'lock.reclaim'
+    fd = os.open(guard, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            return None
+        try:
             try:
-                age = datetime.datetime.now().timestamp() - path.stat().st_mtime
-                if age <= 7200:
+                if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
                     return None
-                guard = state_dir / 'lock.reclaim'
-                try:
-                    guard_fd = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                except FileExistsError:
-                    return None
-                try:
-                    os.close(guard_fd)
-                    if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
-                        return None
-                    path.unlink()
-                finally:
-                    guard.unlink(missing_ok=True)
+                path.unlink()
             except FileNotFoundError:
-                continue
-        else:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump({'pid': os.getpid(), 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}, stream)
-            return path
-    return None
+                pass
+            return create()
+        finally:
+            if os.name != 'nt':
+                guard.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
+        if locked and os.name == 'nt':
+            try:
+                guard.unlink(missing_ok=True)
+            except PermissionError:
+                pass
+
+
+def backup_skill(state_dir, name, target, info, lock_entry):
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    backup = state_dir / 'backups' / name / stamp
+    backup.mkdir(parents=True)
+    shutil.copytree(target, backup / 'skill', symlinks=True)
+    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp}
+    (backup / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+    return backup, stamp
+
+
+def append_log(state_dir, name, status, stamp):
+    log = state_dir / 'logs' / 'maintenance.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': status}) + '\n')
 
 
 def update_dependencies(dry_run=False, offline=False, max_age=None):
@@ -447,11 +487,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 item['status'] = 'planned'
                 continue
             target = Path(info['resolved_path'])
-            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-            backup = state_dir / 'backups' / name / stamp
-            backup.mkdir(parents=True)
-            shutil.copytree(target, backup / 'skill', symlinks=True)
-            (backup / 'metadata.json').write_text(json.dumps({'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock[name].get('skillFolderHash'), 'timestamp': stamp}, indent=2) + '\n', encoding='utf-8')
+            backup, stamp = backup_skill(state_dir, name, target, info, lock[name])
             expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
             original_lock_path = home / '.agents/.skill-lock.json'
             original_lock = original_lock_path.read_bytes()
@@ -473,10 +509,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 write_state(state_dir, state)
                 item.update(status='updated', backup=str(backup))
                 updated = True
-            log = state_dir / 'logs' / 'maintenance.log'
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with log.open('a', encoding='utf-8') as stream:
-                stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': item['status']}) + '\n')
+            append_log(state_dir, name, item['status'], stamp)
         message = 'Update completed.'
         if checked['offline']:
             message += ' Offline: upstream updates could not be fully checked; unknown updates were skipped.'
@@ -495,6 +528,156 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
             lock_path.unlink(missing_ok=True)
 
 
+def update_all(dry_run=False, offline=False):
+    if offline:
+        return 0, {'status': 'skipped', 'offline': True, 'message': 'Offline: global update skipped.', 'not_covered': []}
+    home = user_home()
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    held = None if dry_run else maintenance_lock(state_dir)
+    if not dry_run and held is None:
+        return 3, {'status': 'failed', 'message': 'Another maintenance operation holds the lock.'}
+    try:
+        manifest = read_json(MANIFEST, {})
+        lock = read_lock(home)
+        state = read_json(state_dir / 'state.json', {})
+        baselines = state.get('baselines', {})
+        inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
+        not_covered = {dep['name'] for dep in manifest['dependencies'] if dep['install_method'] != 'skills-cli'}
+        not_covered.update(name for name, entry in lock.items() if entry.get('sourceType') not in (None, 'github'))
+        for root in (home / '.agents/skills', home / '.claude/skills'):
+            if root.is_dir():
+                not_covered.update(p.name for p in root.iterdir() if p.is_dir() and p.name not in lock)
+        targets = []
+        unsafe = []
+        for dep in manifest['dependencies']:
+            if dep['install_method'] != 'skills-cli':
+                continue
+            name = dep['name']
+            info = inventory[name]
+            if not info['resolved_path']:
+                continue
+            entry = lock.get(name, {})
+            source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
+            if (not entry.get('skillFolderHash') or entry.get('source', '').lower() != source.lower()
+                    or name not in baselines or info['issues']):
+                unsafe.append(name)
+            else:
+                targets.append((dep, info, entry))
+        command = ['npx', 'skills@latest', 'update', '-g', '-y']
+        result = {'command': command, 'not_covered': sorted(not_covered)}
+        if unsafe:
+            result.update(status='needs_authorization', message='Unsafe installed dependencies prevent the global update.', unsafe=unsafe)
+            return 1, result
+        if dry_run:
+            result.update(status='planned', message='Global update planned.', backups=[dep['name'] for dep, _, _ in targets])
+            return 0, result
+        backups = []
+        original_lock_path = home / '.agents/.skill-lock.json'
+        original_lock = original_lock_path.read_bytes() if original_lock_path.is_file() else None
+        for dep, info, entry in targets:
+            target = Path(info['resolved_path'])
+            expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
+            backup, stamp = backup_skill(state_dir, dep['name'], target, info, entry)
+            backups.append((dep, target, expected, backup, stamp))
+        try:
+            valid = run_command(command) == 0
+            for dep, target, expected, _, _ in backups:
+                valid = valid and not frontmatter(target, dep['name'], dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
+            for dep, target, _, backup, stamp in backups:
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.copytree(backup / 'skill', target, symlinks=True)
+                append_log(state_dir, dep['name'], 'update_all_failed', stamp)
+            if original_lock is not None:
+                original_lock_path.write_bytes(original_lock)
+            result.update(status='failed', message='Global update failed; managed backups restored.')
+            return 1, result
+        for dep, target, _, _, stamp in backups:
+            baselines[dep['name']] = content_hash(target)
+            append_log(state_dir, dep['name'], 'updated_all', stamp)
+        state['baselines'] = baselines
+        state.pop('last_check', None)
+        write_state(state_dir, state)
+        refresh = 'unavailable'
+        if shutil.which('gentle-ai'):
+            try:
+                refresh = 'ok' if run_command(['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
+            except OSError:
+                refresh = 'failed'
+        result.update(status='updated', registry_refresh=refresh, message='Global update completed. Pi/Gentle Shell sessions need /reload or restart and /skill-registry:refresh.')
+        return 0, result
+    finally:
+        if held is not None:
+            held.unlink(missing_ok=True)
+
+
+def rollback_dependency(name=None, timestamp=None, dry_run=False):
+    home = user_home()
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    manifest = read_json(MANIFEST, {})
+    deps = {dep['name']: dep for dep in manifest['dependencies']}
+    root = state_dir / 'backups'
+    if name is None:
+        backups = []
+        for dep_name in deps:
+            folder = root / dep_name
+            if folder.is_dir():
+                backups.extend({'name': dep_name, 'timestamp': p.name} for p in sorted(folder.iterdir()) if p.is_dir() and (p / 'metadata.json').is_file())
+        return 0, {'message': 'Available backups.', 'backups': backups}
+    if name not in deps or (timestamp is not None and not re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', timestamp)):
+        return 1, {'message': 'Invalid dependency or backup timestamp.', 'status': 'failed'}
+    folder = root / name
+    candidates = sorted((p for p in folder.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', p.name)), reverse=True) if folder.is_dir() else []
+    chosen = next((p for p in candidates if timestamp is None or p.name == timestamp), None)
+    if not chosen:
+        return 1, {'message': 'Backup not found.', 'status': 'failed'}
+    metadata = read_json(chosen / 'metadata.json', {})
+    dep = deps[name]
+    inventory = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}
+    info = inventory[name]
+    target = Path(info['resolved_path']) if info['resolved_path'] else None
+    if not target or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
+        return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
+    if dry_run:
+        return 0, {'message': 'Rollback planned.', 'status': 'planned', 'name': name, 'timestamp': chosen.name}
+    lock_path = maintenance_lock(state_dir)
+    if lock_path is None:
+        return 3, {'message': 'Another maintenance operation holds the lock.', 'status': 'failed'}
+    try:
+        latest = {item['name']: item for item in collect(dry_run=True, no_probes=True)['deps']}[name]
+        if latest['resolved_path'] != str(target) or latest['hash'] != info['hash']:
+            return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
+        current_lock = read_lock(home)
+        backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}))
+        try:
+            shutil.rmtree(target)
+            shutil.copytree(chosen / 'skill', target, symlinks=True)
+            if frontmatter(target, name, dep.get('aliases', [])):
+                raise ValueError('invalid restored skill')
+        except (OSError, ValueError):
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(backup / 'skill', target, symlinks=True)
+            append_log(state_dir, name, 'rollback_failed', stamp)
+            return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
+        state = read_json(state_dir / 'state.json', {})
+        state.setdefault('baselines', {})[name] = content_hash(target)
+        state.pop('last_check', None)
+        write_state(state_dir, state)
+        lock_file = home / '.agents/.skill-lock.json'
+        lock_data = read_json(lock_file, {})
+        if name in lock_data.get('skills', {}) and metadata.get('skillFolderHash'):
+            lock_data['skills'][name]['skillFolderHash'] = metadata['skillFolderHash']
+            lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
+        append_log(state_dir, name, 'restored', stamp)
+        return 0, {'message': 'Backup restored.', 'status': 'restored', 'name': name, 'timestamp': chosen.name, 'backup': str(backup)}
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
@@ -506,8 +689,11 @@ def main(argv=None):
     common.add_argument('--policy', choices=['auto-safe', 'check-only'], default=argparse.SUPPRESS)
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('status', 'doctor', 'check', 'update', 'update-all', 'rollback'):
+    for name in ('status', 'doctor', 'check', 'update', 'update-all'):
         sub.add_parser(name, parents=[common])
+    rollback_parser = sub.add_parser('rollback', parents=[common])
+    rollback_parser.add_argument('dep', nargs='?', help='dependency to restore; omit to list backups')
+    rollback_parser.add_argument('--to', metavar='TIMESTAMP', help='restore a specific backup')
     args = parser.parse_args(argv)
     if getattr(args, 'max_age', 0) < 0:
         parser.error('--max-age must not be negative')
@@ -529,6 +715,27 @@ def main(argv=None):
             for dep in data['deps']:
                 detail = ' '.join(dep['command']) if dep.get('status') == 'planned' else dep.get('reason', '')
                 print(f"{dep['name']:<28} {dep['status']}: {detail}")
+        return code
+    if args.command == 'update-all':
+        code, data = update_all(getattr(args, 'dry_run', False), getattr(args, 'offline', False))
+        if getattr(args, 'json', False):
+            print(json.dumps(data, indent=2))
+        else:
+            print(data['message'])
+            print('Not covered: ' + (', '.join(data.get('not_covered', [])) or 'none'))
+            if data.get('status') == 'planned':
+                print(' '.join(data['command']))
+        return code
+    if args.command == 'rollback':
+        if args.to and not args.dep:
+            parser.error('--to requires a dependency')
+        code, data = rollback_dependency(args.dep, args.to, getattr(args, 'dry_run', False))
+        if getattr(args, 'json', False):
+            print(json.dumps(data, indent=2))
+        else:
+            print(data['message'])
+            for backup in data.get('backups', []):
+                print(f"{backup['name']} {backup['timestamp']}")
         return code
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2

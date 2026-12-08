@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -e
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+script_path="${BASH_SOURCE[0]}"
+while [ -L "$script_path" ]; do
+  script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
+  target="$(readlink -- "$script_path")"
+  case "$target" in
+    /*|[A-Za-z]:[\\/]*) script_path="$target" ;;
+    *) script_path="$script_dir/$target" ;;
+  esac
+done
+script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
 if command -v python >/dev/null 2>&1; then
   exec python "$script_dir/rtb_ui_update.py" "$@"
 elif command -v python3 >/dev/null 2>&1; then
