@@ -228,8 +228,8 @@ def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
                 item['status'] = 'not found in project'
                 for package in package_paths:
                     data = read_json(package, {})
-                    deps = data.get('devDependencies', {}) if isinstance(data, dict) else {}
-                    if isinstance(deps, dict) and tool['name'] in deps:
+                    sections = (data.get('dependencies', {}), data.get('devDependencies', {})) if isinstance(data, dict) else ()
+                    if any(isinstance(deps, dict) and tool['name'] in deps for deps in sections):
                         item['status'] = f'configured ({package.relative_to(project_root).as_posix()})'
                         break
                 else:
@@ -389,7 +389,7 @@ def check_updates(dry_run=False, offline=False, max_age=None):
     result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
-    if not dry_run:
+    if not dry_run and not offline:
         state['last_check'] = result
         write_state(state_dir, state)
     return result

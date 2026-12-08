@@ -228,6 +228,13 @@ class StatusTests(unittest.TestCase):
         self.assertTrue(any('pi' in warning and 'fallback' in warning for warning in data['warnings']))
         self.assertFalse(any('chrome-devtools-mcp: pi' in issue for issue in data['diagnostics']))
 
+    def test_project_tool_in_dependencies_is_still_discovered(self):
+        (self.home / '.git').mkdir()
+        (self.home / 'package.json').write_text(json.dumps({'dependencies': {'@playwright/test': '1'}}), encoding='utf-8')
+        result = self.data('status', '--dry-run')
+        tool = next(t for t in result['tools'] if t['name'] == '@playwright/test')
+        self.assertTrue(tool['status'].startswith('configured'), tool)
+
     def test_project_tools_and_playwright_mcp(self):
         default = self.data('status', '--dry-run')
         tools = {t['name']: t for t in default['tools']}

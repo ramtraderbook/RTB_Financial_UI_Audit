@@ -40,6 +40,17 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return json.loads(out.getvalue())
 
+    def test_offline_check_preserves_state_bytes(self):
+        state = self.home / 'state/state.json'
+        state.parent.mkdir()
+        original = b'{"last_check": {"timestamp": "earlier"}, "other": 1}\n'
+        state.write_bytes(original)
+        with mock.patch.object(module, 'fetch_tree') as fetch:
+            data = self.run_check('--offline')
+        self.assertTrue(data['offline'])
+        self.assertEqual(state.read_bytes(), original)
+        fetch.assert_not_called()
+
     def test_check_compares_tree_hashes_once_per_source_and_reuses(self):
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
         with mock.patch.object(module, 'fetch_tree', return_value=tree, create=True) as fetch:
