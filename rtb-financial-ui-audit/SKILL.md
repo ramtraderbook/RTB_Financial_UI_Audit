@@ -1,0 +1,80 @@
+---
+name: rtb-financial-ui-audit
+description: "Trigger: financial dashboard UI audit, auditoría visual, dashboard financiero, trading, backtesting, Monte Carlo, walk forward, order flow, footprint, heatmap, DOM, RTB-MT5, RTB-Flow, RTB-Flow Public. Orchestrate audit, quick, deep, fix, verify, maintenance, doctor and design-system modes."
+metadata:
+  display_name: RTB_Financial_UI_Audit
+  version: "0.1.0"
+---
+
+## Activation Contract
+
+Audit financial interfaces and dashboards across projects; use the actual project and its users as the source of truth. Modes are skill arguments, not native commands:
+- Codex: `$rtb-financial-ui-audit audit`
+- Claude Code: `/rtb-financial-ui-audit audit`
+- Pi/Gentle Shell: `/skill:rtb-financial-ui-audit audit`
+
+## Hard Rules
+
+- `audit` (default), `quick`, `deep`, and `design-system` never edit application code. Present findings before seeking approval.
+- `fix` changes only explicitly approved items; `verify` only checks. Maintenance is separate from application edits.
+- Preserve calculations, trading strategies, statistical and backtesting algorithms, order execution, risk, cache, data construction, databases, API contracts, sources, paper/live logic, production configuration, credentials, data fidelity and cross-mode determinism. Stop and propose separately if a fix needs a protected layer. No real trades, material rounding, or hiding negative values, uncertainty or risk.
+- Resolve and READ each selected external skill's actual SKILL.md; a name or summary is not execution. Pass exact paths to subagents. Do not copy external instructions into this skill.
+- Resolve conflicts in this order: data integrity and fidelity; preservation of functionality; security and project constraints; financial usability; accessibility and legibility; project design system; performance; aesthetic preferences. Deduplicate findings without inflating severity.
+
+## Argument parsing
+
+Parse `<mode> [target] [--policy auto-safe|check-only] [--profile <profile>]`; default mode is `audit`, default policy is `auto-safe`. `maintenance --apply` selects managed updates. Treat the target and profile as audit scope, not commands; ask for clarification when ambiguous.
+
+## Decision Gates
+
+| Argument | Scope |
+|---|---|
+| audit | Full read-only application audit |
+| quick | One screen or component |
+| deep | Multiple modules and states |
+| fix | Approved corrections only |
+| verify | Check corrections, data and regressions only |
+| maintenance | Check dependency sources, updates and compatibility |
+| maintenance --apply | Apply permitted managed-dependency updates |
+| doctor | Diagnose configuration, paths and dependencies |
+| design-system | Document and assess; propose, do not automatically modify |
+
+Select only relevant dependencies; verify their real installed scope before use:
+
+| Phase | Orientative selection |
+|---|---|
+| Context and visual design | gentle-ui-design, ui-ux-pro-max |
+| Visual critique and consistency | impeccable-design-polish, design-taste-frontend; minimalist-ui for controlled noise reduction |
+| Technical review | web-design-guidelines |
+| Independent review | design-review |
+| Financial charts | visualization; use library-neutral principles where not using Plotly |
+
+Browser evidence: Chrome DevTools or Playwright; use axe-core when available. Record unavailable tools and coverage limitations.
+
+## Execution Steps
+
+0. Preflight: run `python <skill-dir>/scripts/rtb_ui_update.py status --json` (or `doctor`), then `check`. Under auto-safe run `update` only for required/approved managed dependencies without local modifications, warnings or incompatibilities; check-only never changes dependencies. Offline, use the last validated local versions and disclose that updates could not be checked. Missing optional dependencies never block; identify what a missing essential tool prevents verifying. Reuse a recent verifiable result in the same session when applicable. Load [dependency management](references/dependency-management.md).
+1. Discover project, users, modules, technologies, tests, constraints and protected behavior; select a profile.
+2. Safely capture reproducible before evidence and relevant states.
+3. Review visual design using selected loaded skills.
+4. Inspect implementation, accessibility, responsive behavior and performance.
+5. Apply financial standards and project profile.
+6. Deduplicate findings; distinguish evidence, hypotheses and subjective recommendations.
+7. Report priorities, evidence and limitations; obtain approval before application changes.
+8. Only in fix mode, implement approved, incremental, reversible changes.
+9. Verify relevant tests, before/after captures and data fidelity; never auto-update snapshots.
+10. Report actual results, scores where supported, remaining issues and limitations.
+
+For `status --json`, read each selected dependency's `deps[].resolved_path` SKILL.md; inspect status and issues first. Do not execute unreviewed sources. Use `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check|update|update-all|rollback> [--json] [--dry-run] [--policy auto-safe|check-only] [--offline]` or installed `rtb-ui-update <subcommand>`. `update-all` is explicit-only; doctor exits 1 on issues.
+
+## Output Contract
+
+Use Markdown: executive summary, dependency versions, coverage, prioritized findings with evidence and confidence, risks, effort, unevaluated areas and verification plan. After fixes include changed files, actual tests, before/after evidence, regressions and pending work. JSON is optional; never invent scores or test results.
+
+## References
+
+Load only what the task needs:
+- [Methodology](references/audit-methodology.md), [financial standards](references/financial-ui-standards.md), [safety](references/security-and-safety.md)
+- [Dependency management](references/dependency-management.md), [agent compatibility](references/agent-compatibility.md), [design system](references/design-system.md), [scorecard](references/scorecard.md)
+- Profiles: [RTB-MT5](profiles/rtb-mt5.md), [RTB-Flow](profiles/rtb-flow.md), [RTB-Flow Public](profiles/rtb-flow-public.md), [generic](profiles/generic-financial-dashboard.md).
+- Templates: [audit](templates/audit-report.md), [maintenance](templates/maintenance-report.md), [verification](templates/verification-report.md), [issue](templates/issue-template.md), [JSON schema](templates/audit-report.schema.json).

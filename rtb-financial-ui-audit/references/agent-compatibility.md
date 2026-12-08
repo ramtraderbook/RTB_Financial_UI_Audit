@@ -1,0 +1,19 @@
+# Agent compatibility and discovery
+
+Use the repository skill directory as the canonical source and link it into discovered global directories. Confirm current configuration rather than assuming a directory is active.
+
+| Agent | Diagnosed skill discovery | Invocation | Session / MCP |
+|---|---|---|---|
+| Codex | `~/.agents/skills` | `$rtb-financial-ui-audit audit` | Reload or restart if newly installed skills are not visible. MCP configuration: `~/.codex/config.toml`; use `codex mcp add` with options verified against the installed CLI. |
+| Claude Code | `~/.claude/skills` | `/rtb-financial-ui-audit audit` | Reload or restart if needed. Use `claude mcp add -s user` after checking installed CLI syntax; user-scope configuration is managed by Claude. |
+| Pi | `~/.agents/skills` in the diagnosed environment | `/skill:rtb-financial-ui-audit audit` | Refresh/reload or restart if needed. Where the MCP integration supports it, use `$PI_CODING_AGENT_DIR/mcp.json`; verify the active agent directory and integration. |
+| Gentle Shell | `~/.agents/skills` in the diagnosed environment | `/skill:rtb-financial-ui-audit audit` | Refresh/reload or restart if needed. Its isolated agent directory is `~/.gentle-shell/agent`; MCP config is `$PI_CODING_AGENT_DIR/mcp.json` there when that variable points to it. |
+
+In the diagnosed environment `~/.pi/agent/skills` and `~/.gentle-shell/agent/skills` did not exist. Do not assume `~/.codex/skills`, custom Pi directories or these absent paths are active; inspect current settings.
+
+## Links and verification
+
+- On Windows use permitted symlinks or directory junctions; validate target and permissions. If unavailable, use explicit verifiable synchronization and detect drift instead of silently diverging copies.
+- Verify the link resolves to the canonical SKILL.md, then check each agent's actual discovery in a fresh or refreshed session. Distinguish on-disk, indexed, enabled and session-active skills; disclose unverified agents.
+- Refresh via `gentle-ai skill-registry refresh` or `/skill-registry:refresh` where applicable. Reload or restart when the active session does not recognize changes.
+- Keep agent-specific integration in separate adapters; core frontmatter and workflow remain portable Agent Skills. Do not overwrite unrelated configuration or assume an MCP configured for one agent is available to another.

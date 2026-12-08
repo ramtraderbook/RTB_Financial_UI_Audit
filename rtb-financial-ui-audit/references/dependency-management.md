@@ -1,0 +1,31 @@
+# Dependency preflight and maintenance
+
+Run `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check|update|update-all|rollback> [--json] [--dry-run] [--policy auto-safe|check-only] [--offline]`. Once installed, `rtb-ui-update <subcommand>` is available on PowerShell, cmd and Bash. Local state is `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`.
+
+## Each new audit
+
+Reuse a recent verifiable result in the same session if applicable; otherwise:
+1. Identify required and optional dependencies.
+2. Check installation.
+3. Check discovery by the active agent.
+4. Verify original sources.
+5. Check upstream updates.
+6. Under auto-safe, install missing required dependencies only when sources are verified and approved.
+7. Under auto-safe, update approved managed dependencies only when compatible and safe.
+8. Validate resulting SKILL.md, references, scripts and links.
+9. Detect conflicts, duplicates and local modifications.
+10. Refresh registry when appropriate.
+11. Record actual versions, hashes, sources, status and limitations.
+
+## Decision and safety gates
+
+1. Run `status --json` (or `doctor`) first, then `check`; use `--dry-run` to preview.
+2. Inspect `deps[]` fields `name, required, status, resolved_path, source, commit, hash, locally_modified, agents, issues` and `tools[]`. Read each selected real resolved SKILL.md before use. `doctor` exits 1 on issues.
+3. Under `auto-safe`, use `update` only for required/approved managed dependencies without local changes, warnings or incompatibility. `check-only` changes no dependencies.
+4. Retain the prior version and request authorization for customization, security warnings or incompatibility. Review new source and content before execution; never bypass security.
+5. Before updating, record version, commit or hash, preserve a recoverable reference, detect local modifications, check security and compatibility, and prevent conflicting concurrent runs.
+6. After updating, validate SKILL.md files, links, scripts, references and availability for the agents; log changes and run basic checks. Restore the prior version if validation fails and a backup exists.
+
+Offline, use only the last validated local version and state that updates could not be checked. Missing optional dependencies never block the audit; for missing essential tools state precisely what cannot be verified. `update` touches only dependencies managed by this skill; `update-all` is explicit-only, never normal preflight. Recommend new tools rather than adding dependencies automatically. Runtime updates for Codex, Claude Code, Pi, Gentle Shell and Gentle AI are out of scope.
+
+Skills CLI 1.10.1 has `add`, `list`, `remove`, `update`, `install`, and `sync`; it has NO `skills check`. Check updates by comparing recorded lock hashes with verified upstream, not by inventing that command. Its update flags include `-g`, `-p`, `-y`, `--source`, `--bypass-audit`; do not bypass security. Other managers, including bundled gentle-ui-design, retain their own update mechanism. Run `gentle-ai skill-registry refresh` from the project when appropriate, or `/skill-registry:refresh` in Gentle Shell/Pi. Refresh does not itself execute a skill.
