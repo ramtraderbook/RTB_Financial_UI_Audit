@@ -14,8 +14,13 @@ def probe_mcp(cli, name, disabled=False, runner=subprocess.run):
     if not executable:
         return 'unknown'
     try:
-        result = runner([executable, 'mcp', 'get', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-        return 'configured' if result.returncode == 0 else 'not_configured'
+        result = runner([executable, 'mcp', 'get', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', timeout=3, check=False)
+        if result.returncode == 0:
+            return 'configured'
+        message = (result.stdout or '') + '\n' + (result.stderr or '')
+        if any(line.strip().casefold() == f'mcp server not found: {name}'.casefold() for line in message.splitlines()):
+            return 'not_configured'
+        return 'unknown'
     except (OSError, subprocess.TimeoutExpired):
         return 'unknown'
 

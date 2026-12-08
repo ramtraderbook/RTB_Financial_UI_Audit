@@ -212,7 +212,13 @@ def main(argv=None):
         return code
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
-    data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False) or getattr(args, 'offline', False))
+    try:
+        data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False) or getattr(args, 'offline', False))
+    except ValueError as error:
+        if not str(error).startswith('Invalid skill lock:'):
+            raise
+        print(str(error), file=sys.stderr)
+        return 2
     return render_report(data, args.command, getattr(args, 'json', False))
 
 

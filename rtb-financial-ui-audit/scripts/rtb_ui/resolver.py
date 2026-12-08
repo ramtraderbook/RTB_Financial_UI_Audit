@@ -11,7 +11,13 @@ from .state import read_json
 
 
 def read_lock(home):
-    return read_json(home / '.agents' / '.skill-lock.json', {}).get('skills', {})
+    data = read_json(home / '.agents' / '.skill-lock.json', {})
+    if not isinstance(data, dict) or not isinstance(data.get('skills', {}), dict):
+        raise ValueError('Invalid skill lock: expected an object with a skills object')
+    skills = data.get('skills', {})
+    if any(not isinstance(entry, dict) for entry in skills.values()):
+        raise ValueError('Invalid skill lock: skill entries must be objects')
+    return skills
 
 
 def frontmatter(path, name, aliases):

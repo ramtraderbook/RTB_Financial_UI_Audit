@@ -22,6 +22,7 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
     lock = read_lock(home)
     deps = [resolve_dependency(dep, manifest, home, lock, baselines) for dep in manifest['dependencies']]
     changed = False
+    inventory_issues = []
     for dep in deps:
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True
@@ -42,13 +43,14 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
                     tracked[name] = content_hash(Path(locations[0]))
                     changed = True
                 except OSError:
-                    pass
+                    inventory_issues.append(f'{name}: unreadable skill content at {locations[0]}')
         if changed:
             write_state(state_dir, state)
     self_dep = manifest['self']
     disabled = no_probes or 'RTB_UI_AUDIT_USER_HOME' in os.environ or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     project_root, package_paths = project_inventory(project)
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
+            'inventory_issues': inventory_issues,
             'project_root': str(project_root) if project_root else None,
             'package_json_paths': [p.relative_to(project_root).as_posix() for p in package_paths],
             'tools': tool_status(manifest, home, disabled, project_root, package_paths),
@@ -58,7 +60,7 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
 
 
 def diagnostics(data):
-    result = []
+    result = list(data.get('inventory_issues', []))
     for dep in data['deps']:
         for issue in dep['issues']:
             result.append(f"{dep['name']}: {issue}; inspect the installed skill and resolve the issue")
@@ -106,18 +108,23 @@ def render_report(data, command, json_output=False):
     if json_output:
         print(json.dumps(data, indent=2))
     else:
+        def safe_print(line):
+            print(''.join(char if char.isprintable() else char.encode('unicode_escape').decode('ascii') for char in line))
         for dep in data['deps']:
             count = sum(copy['identical'] for copy in dep['agent_copies'])
             copies = f" ({count} identical agent {'copy' if count == 1 else 'copies'})" if count else ''
-            print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}{copies}")
+            safe_print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}{copies}")
         for tool in data['tools']:
             availability = tool.get('status') or ', '.join(f'{agent}={status}' for agent, status in tool['agents'].items())
-            print(f"{tool['name']:<28} {availability}")
+            safe_print(f"{tool['name']:<28} {availability}")
         visible = ', '.join(agent for agent, info in data['self']['agents'].items() if info['visible']) or 'none'
-        print(f"{data['self']['name']:<28} visible: {visible}")
+        safe_print(f"{data['self']['name']:<28} visible: {visible}")
+        if command != 'doctor':
+            for issue in data.get('inventory_issues', []):
+                safe_print(' - ' + issue)
         if command == 'doctor':
             for issue in data['diagnostics']:
-                print(' - ' + issue)
+                safe_print(' - ' + issue)
             for warning in data['warnings']:
-                print(' warning: ' + warning)
+                safe_print(' warning: ' + warning)
     return 1 if command == 'doctor' and data['diagnostics'] else 0

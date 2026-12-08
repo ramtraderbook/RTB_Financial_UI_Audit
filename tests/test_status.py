@@ -47,6 +47,72 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)
 
+    def test_hash_failures_are_reported_without_traceback(self):
+        spec = importlib.util.spec_from_file_location('hash_failure_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.skill('visualization')
+        self.skill('custom-skill')
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.write_text(json.dumps({'skills': {'custom-skill': {'source': 'owner/repo'}}}), encoding='utf-8')
+        for error in (FileNotFoundError('missing'), PermissionError('unreadable')):
+            with self.subTest(error=type(error).__name__), mock.patch.dict(os.environ, self.env, clear=True), mock.patch('rtb_ui.resolver.content_hash', side_effect=error), mock.patch('rtb_ui.report.content_hash', side_effect=error):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = module.main(['doctor', '--json'])
+                self.assertEqual(code, 1)
+                self.assertEqual(err.getvalue(), '')
+                data = json.loads(out.getvalue())
+                dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+                self.assertIn('unreadable', dep['issues'])
+                self.assertTrue(any('custom-skill' in x and 'unreadable' in x for x in data['diagnostics']))
+
+    def test_mcp_probe_distinguishes_lookup_failure(self):
+        spec = importlib.util.spec_from_file_location('mcp_probe_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cases = ((0, '', 'configured'), (1, 'MCP server not found: demo', 'not_configured'),
+                 (1, 'error: unrecognized subcommand', 'unknown'), (1, 'failed to read config', 'unknown'))
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch('rtb_ui.probes.shutil.which', return_value='fake-cli'):
+            for code, message, expected in cases:
+                with self.subTest(message=message):
+                    def runner(*args, **kwargs):
+                        return subprocess.CompletedProcess(args[0], code, '', message)
+                    self.assertEqual(module.probe_mcp('codex', 'demo', runner=runner), expected)
+
+    def test_text_report_escapes_control_characters(self):
+        spec = importlib.util.spec_from_file_location('terminal_report_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            data = module.collect(dry_run=True, no_probes=True)
+        dep = data['deps'][0]
+        dep['resolved_path'] = 'safe\x1b[31m\nspoof'
+        dep['agents']['codex']['broken_links'] = ['bad\x1b[0m\rpath']
+        for command in ('status', 'doctor'):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                module.render_report(data, command)
+            self.assertNotIn('\x1b', out.getvalue())
+            self.assertNotIn('\r', out.getvalue())
+            self.assertIn('safe\\x1b[31m\\nspoof', out.getvalue())
+            if command == 'doctor':
+                self.assertIn('bad\\x1b[0m\\rpath', out.getvalue())
+
+    def test_invalid_lock_shapes_produce_diagnostic(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.parent.mkdir(parents=True)
+        for shape in ([], {'skills': None}):
+            lock.write_text(json.dumps(shape), encoding='utf-8')
+            for command in ('status', 'doctor'):
+                with self.subTest(shape=shape, command=command):
+                    result = self.run_cli(command, '--dry-run')
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('invalid skill lock', result.stderr.lower())
+                    self.assertNotIn('Traceback', result.stderr)
+                    self.assertFalse((self.home / 'state').exists())
+
     def test_lock_source_credentials_are_redacted_in_status_and_doctor(self):
         lock = self.home / '.agents/.skill-lock.json'
         lock.parent.mkdir(parents=True)
