@@ -47,6 +47,20 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)
 
+    def test_tracked_non_manifest_baseline_created_once_by_status_and_doctor(self):
+        skill = self.skill('custom-skill')
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.write_text(json.dumps({'skills': {'custom-skill': {'source': 'owner/repo'}}}), encoding='utf-8')
+        self.data('status', '--dry-run')
+        self.assertFalse((self.home / 'state').exists())
+        self.data('status')
+        state_path = self.home / 'state/state.json'
+        baseline = json.loads(state_path.read_text(encoding='utf-8'))['tracked_baselines']['custom-skill']
+        self.assertEqual(len(baseline), 64)
+        (skill / 'SKILL.md').write_text('changed', encoding='utf-8')
+        self.data('doctor', code=1)
+        self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))['tracked_baselines']['custom-skill'], baseline)
+
     def test_discovery_schema_lock_and_idempotency(self):
         for name in NAMES:
             self.skill(name)

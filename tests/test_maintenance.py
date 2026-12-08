@@ -416,6 +416,28 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(extra.read_text(encoding='utf-8'), 'reference')
             self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
 
+    def test_update_all_refuses_unprotected_non_manifest_tracked_skill(self):
+        skill = self.home / '.agents/skills/custom-skill'
+        skill.mkdir(parents=True)
+        content = '---\nname: custom-skill\ndescription: Customized\n---\nlocal changes\n'
+        (skill / 'SKILL.md').write_text(content, encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['custom-skill'] = {'source': 'owner/repo', 'sourceType': 'github', 'skillFolderHash': '0' * 40}
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        before = lock.read_bytes()
+        output, error = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, 'run_command') as runner, contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            code = module.main(['update-all', '--json'])
+        self.assertEqual(code, 1)
+        self.assertEqual(error.getvalue(), '')
+        data = json.loads(output.getvalue())
+        self.assertEqual(data['status'], 'needs_authorization')
+        self.assertIn('custom-skill', data['unsafe'])
+        runner.assert_not_called()
+        self.assertEqual((skill / 'SKILL.md').read_text(encoding='utf-8'), content)
+        self.assertEqual(lock.read_bytes(), before)
+
     def test_update_all_backs_up_before_global_command_and_dry_run(self):
         (self.home / '.agents/skills/manual-skill').mkdir()
         lock = self.home / '.agents/.skill-lock.json'

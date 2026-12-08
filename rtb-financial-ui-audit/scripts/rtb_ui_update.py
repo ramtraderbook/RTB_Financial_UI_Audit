@@ -264,8 +264,21 @@ def collect(dry_run=False, project=None, no_probes=False):
     for dep in deps:
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True
-    if changed and not dry_run:
-        write_state(state_dir, state)
+    if not dry_run:
+        tracked = state.setdefault('tracked_baselines', {})
+        for name in lock:
+            if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..') or name in tracked:
+                continue
+            visibility = agent_visibility(name, [], manifest, home)
+            locations = [path for agent in visibility.values() for path in agent['locations']]
+            if locations:
+                try:
+                    tracked[name] = content_hash(Path(locations[0]))
+                    changed = True
+                except OSError:
+                    pass
+        if changed:
+            write_state(state_dir, state)
     self_dep = manifest['self']
     disabled = no_probes or 'RTB_UI_AUDIT_USER_HOME' in os.environ or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     project_root, package_paths = project_inventory(project)
@@ -742,7 +755,10 @@ def update_all(dry_run=False, offline=False):
             if root.is_dir():
                 not_covered.update(p.name for p in root.iterdir() if p.is_dir() and p.name not in lock)
         targets = []
-        unsafe = []
+        managed_names = {dep['name'] for dep in manifest['dependencies'] if dep['install_method'] == 'skills-cli'}
+        discovery_roots = {expand_path(root, home) for roots in manifest['agent_discovery'].values() for root in roots if expand_path(root, home)}
+        unsafe = sorted(name for name in lock if name not in managed_names and any(
+            Path(root).is_dir() and any(p.name == name and p.is_dir() for p in Path(root).iterdir()) for root in discovery_roots))
         for dep in manifest['dependencies']:
             if dep['install_method'] != 'skills-cli':
                 continue

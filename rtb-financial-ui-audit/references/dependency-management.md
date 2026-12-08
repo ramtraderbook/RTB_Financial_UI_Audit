@@ -2,6 +2,8 @@
 
 Run `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check|update|update-all|rollback> [--json] [--dry-run] [--project <dir>] [--no-probes] [--offline] [--max-age <minutes>] [--policy auto-safe|check-only]`. Without `--project`, the current Git repository is detected when possible; dependencies, devDependencies and node_modules are inspected. `check` compares Skills CLI lock hashes against GitHub trees, records online results in local state unless dry-run, and can reuse a recent result with `--max-age` if the lock is unchanged. Offline or failed requests are reported as unknown. `update` backs up eligible skills, validates updates and restores failures; it exits 3 on lock contention. `--policy check-only` checks without updating. `update-all` is explicit, backs up installed manifest skills and refuses unsafe ones before invoking the global Skills CLI update; it reports skills not covered. `rollback` lists backups; `rollback <dep> [--to <timestamp>]` backs up the current skill and restores a selected or latest backup. Bash, PowerShell and cmd wrapper scripts are provided. Local state, backups and logs are under `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`.
 
+A first non-dry-run `status` or `doctor` records the current bytes of discovered lock-tracked skills as their baseline; it cannot detect modifications made before that first baseline. Run `rtb-ui-update status` immediately after installing or updating skills.
+
 ## Each new audit
 
 Reuse a recent verifiable result in the same session if applicable; otherwise:
