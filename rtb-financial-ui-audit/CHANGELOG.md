@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Hardened state handling and maintenance locks, backup recovery, installation conflict handling, CLI option validation and MCP probing.
+- Clarified supported per-command options and the backup-and-replace behavior of forced shim installation.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

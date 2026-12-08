@@ -68,16 +68,16 @@ After a PATH wrapper is installed, use `rtb-ui-update`; without one, replace it 
 | `rtb-ui-update update-all` | Explicitly update global Skills CLI skills; skips a global update when the manager confirms all tracked sources are current |
 | `rtb-ui-update rollback [<dep>] [--to <timestamp>]` | List backups, or restore a dependency's selected or latest backup |
 
-The commands above accept `--json`, `--dry-run`, `--offline`, `--project <dir>`, `--no-probes`, `--max-age <minutes>` and `--policy auto-safe|check-only`. `--project` enables project-level tool checks; `check --save-cache` explicitly saves an online check, and `--max-age` reuses a recent saved check when the lock is unchanged. Plain `check` does not write files. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.
+See the [per-command flag matrix](references/dependency-management.md#command-options) for supported options. `--project` enables project-level tool checks for `status` and `doctor`; `check --save-cache` explicitly saves an online check, and `--max-age` reuses a recent saved check when the lock is unchanged. Plain `check` does not write files. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.
 
-`install` and `uninstall` also accept `--agent-dir <dir>` (repeatable) and `--bin-dir <dir>`, plus the common flags above and `-h` / `--help`. `install` alone accepts `--force`, which replaces foreign links but never real files or directories. For example:
+`install --force` replaces foreign discovery links and backs up then replaces foreign regular files at command-shim paths. It never replaces discovery directories or real skill folders. `install` and `uninstall` accept `--agent-dir <dir>` (repeatable) and `--bin-dir <dir>`. For example:
 
 ```bash
 rtb-ui-update install --dry-run --agent-dir <dir> --bin-dir <dir>
 rtb-ui-update uninstall --dry-run --agent-dir <dir> --bin-dir <dir>
 ```
 
-Use the same custom directories when uninstalling. Check `install --help` and `uninstall --help` for the installed version.
+Use the same custom directories when uninstalling. Command help currently lists some options that its validation rejects; consult the flag matrix for supported combinations.
 
 ### Recovery
 
