@@ -66,6 +66,38 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
         preserved = list((self.home / 'state/backups/replaced-files').rglob('local.txt'))
         self.assertEqual([p.read_text(encoding='utf-8') for p in preserved], ['local'])
 
+    def test_saved_file_rejects_directory_with_nested_excluded_entry(self):
+        from rtb_ui.backup import restore_backup
+        saved = self.skill / 'reference'
+        saved.write_text('saved', encoding='utf-8')
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        saved.unlink()
+        (saved / 'nested').mkdir(parents=True)
+        secret = saved / 'nested/.env'
+        secret.write_text('fixture', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'excluded'):
+            restore_backup(backup, self.skill)
+        self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
+
+    def test_saved_file_replaces_directory_with_external_symlink(self):
+        from rtb_ui.backup import restore_backup
+        saved = self.skill / 'reference'
+        saved.write_text('saved', encoding='utf-8')
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        saved.unlink()
+        saved.mkdir()
+        outside = self.home / 'outside'
+        outside.mkdir()
+        secret = outside / '.env'
+        secret.write_text('fixture', encoding='utf-8')
+        try:
+            os.symlink(outside, saved / 'link', target_is_directory=True)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        restore_backup(backup, self.skill)
+        self.assertEqual(saved.read_text(encoding='utf-8'), 'saved')
+        self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
+
     def test_backup_without_lock_file(self):
         backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {'commit': 'abc'}, save_lock=False)
         self.assertFalse((backup / 'lock-entry.json').exists())

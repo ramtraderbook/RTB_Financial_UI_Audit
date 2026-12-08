@@ -84,6 +84,16 @@ def restore_skill(source, target, recovery=None, displaced=None):
                 if saved.is_dir():
                     restore_dir(saved, entry)
                 elif saved.is_file():
+                    def scan_error(error):
+                        raise error
+                    for root, dirs, files in os.walk(entry, followlinks=False, onerror=scan_error):
+                        for name in dirs + files:
+                            child = Path(root) / name
+                            # Check the corresponding backup path for name-based exclusions;
+                            # links themselves are movable and must never be traversed.
+                            if excluded_entry(source / child.relative_to(target)):
+                                raise ValueError(f'Cannot replace directory containing excluded entry: {child}')
+                        dirs[:] = [name for name in dirs if not is_link(Path(root) / name)]
                     area = recovery or source.parent / 'replaced-files'
                     area.mkdir(parents=True, exist_ok=True)
                     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
@@ -294,13 +304,17 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
                 lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
             write_state(state_dir, state)
         except (OSError, ValueError):
-            try:
-                for path, original in snapshots.items():
+            recovery_errors = []
+            for path, original in snapshots.items():
+                try:
                     if original is None:
                         if path.exists():
                             path.unlink()
                     elif not path.exists() or path.read_bytes() != original:
                         path.write_bytes(original)
+                except (OSError, ValueError):
+                    recovery_errors.append(str(path))
+            try:
                 undo_displacements(displaced)
                 for path in reversed(created):
                     if is_link(path):
@@ -312,7 +326,9 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
                 if backup is not None:
                     restore_backup(backup, target)
             except (OSError, ValueError):
-                return 1, {'message': 'Rollback and recovery failed.', 'status': 'failed'}
+                recovery_errors.append('skill files')
+            if recovery_errors:
+                return 1, {'message': 'Rollback and recovery failed; could not restore: ' + ', '.join(recovery_errors), 'status': 'failed'}
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         append_log(state_dir, name, 'restored', stamp)

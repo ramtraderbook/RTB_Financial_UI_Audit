@@ -29,6 +29,32 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
                 self.assertEqual(state.read_bytes(), expected_state)
                 self.assertEqual(lock.read_bytes(), expected_lock)
 
+    def test_failed_lock_snapshot_restore_does_not_prevent_skill_recovery(self):
+        from rtb_ui import backup as backup_module
+        def runner(_):
+            (self.skill / 'SKILL.md').write_text(self.original + 'updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['skillFolderHash'] = 'changed'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        expected_state = (self.home / 'state/state.json').read_bytes()
+        original_write = Path.write_bytes
+        def fail_lock(path, data):
+            if path == lock:
+                raise PermissionError('lock restore denied')
+            return original_write(path, data)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(backup_module, 'write_state', side_effect=PermissionError('state denied')), mock.patch.object(Path, 'write_bytes', fail_lock), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['rollback', '--json', 'design-review'])
+        result = json.loads(out.getvalue())
+        self.assertEqual((code, err.getvalue(), result['status']), (1, '', 'failed'))
+        self.assertIn(str(lock), result['message'])
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'updated\n')
+        self.assertEqual((self.home / 'state/state.json').read_bytes(), expected_state)
+
     def test_timestamp_without_dependency_is_rejected(self):
         from rtb_ui.backup import rollback_dependency
         code, result = rollback_dependency(timestamp='20260101T000000.000000Z')
