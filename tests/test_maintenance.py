@@ -141,6 +141,12 @@ class UpdateTests(unittest.TestCase):
         self.skill.mkdir(parents=True)
         self.original = '---\nname: design-review\ndescription: Good skill\n---\nOriginal\n'
         (self.skill / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        for dep in module.read_json(module.MANIFEST, {})['dependencies']:
+            if dep['name'] == 'design-review':
+                continue
+            folder = self.home / '.agents/skills' / dep['name']
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'SKILL.md').write_text(f"---\nname: {dep['name']}\ndescription: Fixture\n---\n", encoding='utf-8')
         module.collect(no_probes=True)
         self.tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
 
@@ -626,6 +632,84 @@ class UpdateTests(unittest.TestCase):
             code, _ = self.run_update()
             self.assertEqual(code, 3)
             runner.assert_not_called()
+
+
+class MissingInstallTests(unittest.TestCase):
+    def setUp(self):
+        CheckTests.setUp(self)
+        manifest = module.read_json(module.MANIFEST, {})
+        manifest['dependencies'] = [d for d in manifest['dependencies'] if d['name'] in ('visualization', 'gentle-ui-design')]
+        path = self.home / 'manifest.json'
+        path.write_text(json.dumps(manifest), encoding='utf-8')
+        patcher = mock.patch.object(module, 'MANIFEST', path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def execute_update(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update', '--json', *args])
+        self.assertEqual(err.getvalue(), '')
+        return code, json.loads(out.getvalue())
+
+    def test_missing_install_plan_policy_and_success(self):
+        target = self.home / '.agents/skills/visualization'
+        expected = ['npx', 'skills@latest', 'add', 'atlassian-labs/data-visualization-skill', '--skill', 'visualization', '-g', '-a', 'codex', '-a', 'claude-code', '-y']
+        calls = []
+        def runner(command):
+            calls.append(command)
+            target.mkdir(parents=True)
+            (target / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.execute_update('--dry-run')
+            self.assertEqual(code, 0)
+            items = {d['name']: d for d in result['deps']}
+            self.assertEqual(items['visualization']['command'], expected)
+            self.assertEqual(items['visualization']['status'], 'planned')
+            self.assertEqual(items['gentle-ui-design']['status'], 'missing: install/update Gentle Shell (gentle-pi)')
+            self.assertEqual(calls, [])
+            code, result = self.execute_update('--policy', 'check-only', '--dry-run')
+            self.assertEqual(code, 0)
+            self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['update_status'], 'missing (would install)')
+            self.assertEqual(calls, [])
+            code, result = self.execute_update()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [expected])
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['status'], 'installed')
+        state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['baselines']['visualization'], module.content_hash(target))
+
+    def test_invalid_existing_copy_is_not_overwritten(self):
+        target = self.home / '.claude/skills/visualization'
+        target.mkdir(parents=True)
+        content = 'not a valid skill'
+        (target / 'SKILL.md').write_text(content, encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command') as runner:
+            code, result = self.execute_update()
+        self.assertEqual(code, 0)
+        item = next(d for d in result['deps'] if d['name'] == 'visualization')
+        self.assertEqual(item['status'], 'needs_authorization')
+        self.assertEqual(item['reason'], f'invalid existing copy at {target}')
+        self.assertEqual((target / 'SKILL.md').read_text(encoding='utf-8'), content)
+        runner.assert_not_called()
+
+    def test_warning_and_invalid_frontmatter_fail_closed(self):
+        existing = self.home / '.agents/skills/unrelated/SKILL.md'
+        existing.parent.mkdir(parents=True)
+        existing.write_text('keep', encoding='utf-8')
+        target = self.home / '.agents/skills/visualization'
+        def runner(command):
+            target.mkdir(parents=True, exist_ok=True)
+            (target / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            return module.CommandResult(0, ['WARNING risk'], ['warning', 'risk'])
+        with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['status'], 'needs_authorization')
+        self.assertEqual(existing.read_text(encoding='utf-8'), 'keep')
+        state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
+        self.assertNotIn('visualization', state.get('baselines', {}))
 
 
 class LaunchTests(unittest.TestCase):

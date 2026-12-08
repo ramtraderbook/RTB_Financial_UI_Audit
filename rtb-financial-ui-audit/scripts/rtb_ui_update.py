@@ -460,7 +460,7 @@ def run_command(command):
     executable = shutil.which(command[0])
     if not executable:
         raise FileNotFoundError(command[0])
-    if command[0] != 'npx' or command[1:3] != ['skills@latest', 'update']:
+    if command[0] != 'npx' or command[1:3] not in (['skills@latest', 'update'], ['skills@latest', 'add']):
         return subprocess.run([executable, *command[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
     result = subprocess.run([executable, *command[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', check=False)
     marker = re.compile(r'warning|flagged|risk|audit|malicious|unsafe', re.I)
@@ -694,12 +694,71 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
         failed = False
         updated = False
         for dep in manifest['dependencies']:
-            if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
-                continue
             name = dep['name']
             info = local[name]
+            if not info['locations'] and dep.get('required') and dep['install_method'] == 'gentle-pi-package':
+                results.append({'name': name, 'status': 'missing: install/update Gentle Shell (gentle-pi)'})
+                continue
+            if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
+                continue
             item = {'name': name}
             results.append(item)
+            valid_location = any(not loc['issues'] for loc in info['locations'])
+            if not valid_location:
+                existing = []
+                for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
+                    for alias in [name] + dep.get('aliases', []):
+                        expanded = expand_path(template.replace('{name}', alias), home)
+                        if expanded:
+                            existing.extend(Path(p) for p in sorted(glob.glob(expanded)))
+                            candidate = Path(expanded)
+                            if not glob.has_magic(expanded) and candidate.is_symlink() and candidate not in existing:
+                                existing.append(candidate)
+                if existing:
+                    item.update(status='needs_authorization', reason=f'invalid existing copy at {existing[0]}')
+                    continue
+            if not info['locations'] and dep.get('required'):
+                source = dep.get('upstream_repo', '')
+                match = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', source)
+                skill_id = dep.get('skill_id', '')
+                agents = [agent for agent in ('codex', 'claude-code') if agent in dep.get('agents', [])]
+                if not match or not re.fullmatch(r'[A-Za-z0-9_-]+', skill_id) or not agents or any(v['broken_links'] for v in info['agents'].values()):
+                    item.update(status='needs_authorization', reason='unverified source, skill id, agents or conflicting discovery link')
+                    continue
+                command = ['npx', 'skills@latest', 'add', match.group(1), '--skill', skill_id, '-g']
+                for agent in agents:
+                    command.extend(['-a', agent])
+                command.append('-y')
+                item['command'] = command
+                if offline:
+                    item.update(status='skipped', reason='offline')
+                    continue
+                if dry_run:
+                    item['status'] = 'planned'
+                    continue
+                warnings = []; warning_markers = []
+                try:
+                    code = run_command(command)
+                    warnings = getattr(code, 'warning_lines', [])
+                    warning_markers = getattr(code, 'warning_markers', [])
+                    installed = resolve_dependency(dep, manifest, home, read_lock(home), {})
+                    valid = code == 0 and not warnings and installed['resolved_path'] and not installed['issues']
+                except Exception:
+                    valid = False
+                if not valid:
+                    item.update(status='needs_authorization' if warnings else 'failed', reason='manager reported warnings' if warnings else 'installation or validation failed')
+                    if warnings:
+                        item.update(warning_lines=warnings, warning_markers=warning_markers)
+                    failed = True
+                else:
+                    baselines[name] = installed['hash']
+                    state['baselines'] = baselines
+                    state.pop('last_check', None)
+                    write_state(state_dir, state)
+                    item['status'] = 'installed'
+                    updated = True
+                append_log(state_dir, name, item['status'], datetime.datetime.now(datetime.timezone.utc).isoformat())
+                continue
             if name not in lock or not lock[name].get('skillFolderHash'):
                 item.update(status='needs_authorization', reason='lock entry missing')
                 continue
@@ -1091,6 +1150,13 @@ def main(argv=None):
         return code
     if args.command == 'check' or (args.command in ('update', 'update-all') and getattr(args, 'policy', 'auto-safe') == 'check-only'):
         data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None))
+        if args.command == 'update':
+            manifest = read_json(MANIFEST, {})
+            by_name = {dep['name']: dep for dep in manifest['dependencies']}
+            for item in data['deps']:
+                dep = by_name[item['name']]
+                if not item['resolved_path'] and dep.get('required'):
+                    item['update_status'] = ('missing (would install)' if dep['install_method'] == 'skills-cli' else 'missing: install/update Gentle Shell (gentle-pi)')
         if getattr(args, 'json', False):
             print(json.dumps(data, indent=2))
         else:

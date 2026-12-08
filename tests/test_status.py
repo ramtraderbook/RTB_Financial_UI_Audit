@@ -176,6 +176,9 @@ class StatusTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         canonical = self.skill('visualization')
+        for name in NAMES:
+            if name != 'visualization':
+                self.skill(name)
         copy = self.skill('visualization', root='.claude/skills')
         lock = self.home / '.agents/.skill-lock.json'
         lock.write_text(json.dumps({'skills': {'visualization': {'source': 'atlassian-labs/data-visualization-skill', 'skillFolderHash': 'old', 'skillPath': 'skills/v/SKILL.md'}}}), encoding='utf-8')
@@ -183,6 +186,7 @@ class StatusTests(unittest.TestCase):
             module.collect(no_probes=True)
             tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}
             def run(command):
+                self.assertEqual(command, ['npx', 'skills@latest', 'update', 'visualization', '-g', '-y'])
                 (canonical / 'SKILL.md').write_text((canonical / 'SKILL.md').read_text(encoding='utf-8') + 'updated\n', encoding='utf-8')
                 return 0
             output, error = io.StringIO(), io.StringIO()
@@ -202,6 +206,9 @@ class StatusTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         canonical = self.skill('visualization')
+        for name in NAMES:
+            if name != 'visualization':
+                self.skill(name)
         link = self.home / '.claude/skills/visualization'
         self.link_dir(link, canonical)
         lock = self.home / '.agents/.skill-lock.json'
@@ -210,6 +217,7 @@ class StatusTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env, clear=True):
             module.collect(no_probes=True)
             def run(command):
+                self.assertEqual(command, ['npx', 'skills@latest', 'update', 'visualization', '-g', '-y'])
                 if getattr(os.path, 'isjunction', lambda _: False)(link):
                     os.rmdir(link)
                 else:
