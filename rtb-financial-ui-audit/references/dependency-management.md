@@ -17,7 +17,7 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 | `uninstall` | `--agent-dir <dir>` (repeatable), `--bin-dir <dir>` |
 | `rollback [<dep>]` | `--to <timestamp>` (requires `<dep>`) |
 
-`--max-age` must be non-negative. `update-all --force` cannot be combined with `--policy check-only`. Subcommand help currently lists shared parser options even when command validation rejects them; the table reflects validation, not just help output. For install, `--force` replaces foreign discovery links and backs up then replaces foreign regular files at command-shim paths; discovery directories and real skill folders are never replaced.
+`--max-age` must be non-negative. `update-all --force` cannot be combined with `--policy check-only`. For install, `--force` replaces foreign discovery links and backs up then replaces foreign regular files at command-shim paths; discovery directories and real skill folders are never replaced.
 
 Backups contain the canonical managed skill files, recorded agent copies and discovery links, metadata, and only that skill's redacted lock entry—not the full manager lock. Credential-like files and symlinks within skills are excluded. Full lock bytes are retained only in memory for automatic recovery during the current update. Explicit rollback restores the canonical folder and recorded copies, restores unredacted lock-entry values while retaining current values where the backup is redacted, and resets the content baseline. A real directory replacing a discovery link during a failed update is retained under `backups/replaced-links/<timestamp>/` before the link is recreated.
 

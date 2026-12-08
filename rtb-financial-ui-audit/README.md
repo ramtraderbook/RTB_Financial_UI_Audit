@@ -77,7 +77,7 @@ rtb-ui-update install --dry-run --agent-dir <dir> --bin-dir <dir>
 rtb-ui-update uninstall --dry-run --agent-dir <dir> --bin-dir <dir>
 ```
 
-Use the same custom directories when uninstalling. Command help currently lists some options that its validation rejects; consult the flag matrix for supported combinations.
+Use the same custom directories when uninstalling. Use `<command> --help` for command-specific options, and consult the flag matrix for supported combinations.
 
 ### Recovery
 

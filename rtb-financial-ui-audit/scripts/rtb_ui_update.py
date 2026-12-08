@@ -97,32 +97,6 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(errors='replace')
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
-    common.add_argument('--dry-run', action='store_true', default=argparse.SUPPRESS)
-    common.add_argument('--offline', action='store_true', default=argparse.SUPPRESS)
-    common.add_argument('--project', default=argparse.SUPPRESS, help='inspect this project directory; otherwise detect the current Git repository')
-    common.add_argument('--no-probes', action='store_true', default=argparse.SUPPRESS)
-    common.add_argument('--max-age', type=float, default=argparse.SUPPRESS, metavar='MINUTES', help='reuse a recent check for up to MINUTES')
-    common.add_argument('--policy', choices=['auto-safe', 'check-only'], default=argparse.SUPPRESS)
-    parser = argparse.ArgumentParser(description=__doc__, parents=[common])
-    sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('status', 'doctor', 'check', 'update', 'update-all'):
-        command_parser = sub.add_parser(name, parents=[common])
-        if name == 'check':
-            command_parser.add_argument('--save-cache', action='store_true', help='save the online check for later reuse')
-        if name == 'update-all':
-            command_parser.add_argument('--force', action='store_true', help='allow backed-up locally modified tracked skills')
-    for name in ('install', 'uninstall'):
-        install_parser = sub.add_parser(name, parents=[common], help=f'{name} global discovery links and command shims')
-        install_parser.add_argument('--agent-dir', action='append', help='additional agent skills directory (repeatable)')
-        install_parser.add_argument('--bin-dir', help='directory for command shims')
-        if name == 'install':
-            install_parser.add_argument('--force', action='store_true', help='replace foreign links, never real files or directories')
-    rollback_parser = sub.add_parser('rollback', parents=[common])
-    rollback_parser.add_argument('dep', nargs='?', help='dependency to restore; omit to list backups')
-    rollback_parser.add_argument('--to', metavar='TIMESTAMP', help='restore a specific backup')
-    args = parser.parse_args(argv)
     supported = {
         'json': set(('status', 'doctor', 'check', 'update', 'update-all', 'install', 'uninstall', 'rollback')),
         'dry_run': set(('status', 'doctor', 'check', 'update', 'update-all', 'install', 'uninstall', 'rollback')),
@@ -132,6 +106,41 @@ def main(argv=None):
         'max_age': set(('check', 'update')),
         'policy': set(('update', 'update-all')),
     }
+
+    def common_options(command=None):
+        common = argparse.ArgumentParser(add_help=False)
+        def add(option, **kwargs):
+            key = option[2:].replace('-', '_')
+            if command is not None and command not in supported[key]:
+                kwargs['help'] = argparse.SUPPRESS
+            common.add_argument(option, default=argparse.SUPPRESS, **kwargs)
+        add('--json', action='store_true')
+        add('--dry-run', action='store_true')
+        add('--offline', action='store_true')
+        add('--project', help='inspect this project directory; otherwise detect the current Git repository')
+        add('--no-probes', action='store_true')
+        add('--max-age', type=float, metavar='MINUTES', help='reuse a recent check for up to MINUTES')
+        add('--policy', choices=['auto-safe', 'check-only'])
+        return common
+
+    parser = argparse.ArgumentParser(description=__doc__, parents=[common_options()])
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name in ('status', 'doctor', 'check', 'update', 'update-all'):
+        command_parser = sub.add_parser(name, parents=[common_options(name)])
+        if name == 'check':
+            command_parser.add_argument('--save-cache', action='store_true', help='save the online check for later reuse')
+        if name == 'update-all':
+            command_parser.add_argument('--force', action='store_true', help='allow backed-up locally modified tracked skills')
+    for name in ('install', 'uninstall'):
+        install_parser = sub.add_parser(name, parents=[common_options(name)], help=f'{name} global discovery links and command shims')
+        install_parser.add_argument('--agent-dir', action='append', help='additional agent skills directory (repeatable)')
+        install_parser.add_argument('--bin-dir', help='directory for command shims')
+        if name == 'install':
+            install_parser.add_argument('--force', action='store_true', help='replace foreign discovery links; backs up and replaces foreign regular shim files; never replaces discovery directories or real skill folders')
+    rollback_parser = sub.add_parser('rollback', parents=[common_options('rollback')])
+    rollback_parser.add_argument('dep', nargs='?', help='dependency to restore; omit to list backups')
+    rollback_parser.add_argument('--to', metavar='TIMESTAMP', help='restore a specific backup')
+    args = parser.parse_args(argv)
     for option, commands in supported.items():
         if hasattr(args, option) and args.command not in commands:
             parser.error(f"--{option.replace('_', '-')} is not supported for {args.command}")
