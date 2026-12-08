@@ -54,7 +54,7 @@ def unlink_link(path):
         path.unlink()
 
 
-def restore_skill(source, target, recovery=None):
+def restore_skill(source, target, recovery=None, displaced=None):
     """Restore managed files without touching excluded entries in the target."""
     if is_link(target):
         raise ValueError('restore target is a link')
@@ -87,7 +87,10 @@ def restore_skill(source, target, recovery=None):
                     area = recovery or source.parent / 'replaced-files'
                     area.mkdir(parents=True, exist_ok=True)
                     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-                    shutil.move(str(entry), str(area / stamp))
+                    moved = area / stamp
+                    shutil.move(str(entry), str(moved))
+                    if displaced is not None:
+                        displaced.append((entry, moved))
                 else:
                     remove_managed(entry)
                     if not any(entry.iterdir()):
@@ -110,12 +113,33 @@ def restore_skill(source, target, recovery=None):
     restore_dir(source, target)
 
 
-def restore_backup(backup, target):
+def undo_displacements(displaced):
+    for path, saved in reversed(displaced):
+        if is_link(path):
+            unlink_link(path)
+        elif path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+        shutil.move(str(saved), str(path))
+    displaced.clear()
+
+
+def restore_backup(backup, target, displaced=None):
+    journal = [] if displaced is None else displaced
+    try:
+        _restore_backup(backup, target, journal)
+    except (OSError, ValueError):
+        undo_displacements(journal)
+        raise
+
+
+def _restore_backup(backup, target, displaced):
     metadata = read_json(backup / 'metadata.json', {})
     recovery = backup.parents[2] / 'backups' / 'replaced-files'
-    restore_skill(backup / 'skill', target, recovery)
+    restore_skill(backup / 'skill', target, recovery, displaced)
     for index, path in enumerate(metadata.get('copies', [])):
-        restore_skill(backup / 'copies' / str(index), Path(path), recovery)
+        restore_skill(backup / 'copies' / str(index), Path(path), recovery, displaced)
     for index, link in enumerate(metadata.get('links', [])):
         path = Path(link['path'])
         is_link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
@@ -123,12 +147,26 @@ def restore_backup(backup, target):
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
             quarantine = backup.parents[2] / 'backups' / 'replaced-links' / stamp
             quarantine.mkdir(parents=True)
-            shutil.move(str(path), str(quarantine / str(index)))
+            moved = quarantine / str(index)
+            shutil.move(str(path), str(moved))
+            displaced.append((path, moved))
         if is_link and (not path.exists() or not same_real_path(path, link['target'])):
             temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
             try:
                 create_discovery_link(temporary, Path(link['target']))
-                os.replace(temporary, path)
+                try:
+                    os.replace(temporary, path)
+                except PermissionError:
+                    if os.name != 'nt':
+                        raise
+                    previous = path.with_name(path.name + '.' + uuid.uuid4().hex + '.old')
+                    os.rename(path, previous)
+                    try:
+                        os.rename(temporary, path)
+                    except OSError:
+                        os.rename(previous, path)
+                        raise
+                    unlink_link(previous)
             finally:
                 if os.path.lexists(temporary):
                     unlink_link(temporary)
@@ -140,7 +178,10 @@ def restore_backup(backup, target):
 
 def divergent_copies(info, target):
     """Re-hash each previously discovered independent agent copy after an update."""
-    digest = content_hash(target)
+    try:
+        digest = content_hash(target)
+    except OSError:
+        return [f'missing or unreadable primary skill at {target}']
     problems = []
     for loc in info.get('locations', []):
         if loc.get('link_target') and not (Path(loc['path']).is_dir() and same_real_path(loc['path'], loc['link_target'])):
@@ -177,7 +218,10 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
     if not chosen:
         return 1, {'message': 'Backup not found.', 'status': 'failed'}
     metadata = read_json(chosen / 'metadata.json', {})
-    info, dep = tracked_fn(name, manifest, home, read_lock(home))
+    try:
+        info, dep = tracked_fn(name, manifest, home, read_lock(home))
+    except OSError:
+        return 1, {'message': 'Current skill is missing or unreadable.', 'status': 'failed'}
     target = Path(info['resolved_path']) if info['resolved_path'] else Path(metadata.get('resolved_path', ''))
     roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
              for root in paths if expand_path(root, home)]
@@ -206,14 +250,17 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
     if lock_path is None:
         return 3, {'message': 'Another maintenance operation holds the lock.', 'status': 'failed'}
     try:
-        latest, _ = tracked_fn(name, manifest, home, read_lock(home))
-        if latest['resolved_path'] != info['resolved_path'] or latest['hash'] != info['hash']:
-            return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
-        current_lock = read_lock(home)
-        if target.is_dir():
-            backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}), all_copies=True)
-        else:
-            backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        try:
+            latest, _ = tracked_fn(name, manifest, home, read_lock(home))
+            if latest['resolved_path'] != info['resolved_path'] or latest['hash'] != info['hash']:
+                return 1, {'message': 'Current skill changed before the lock was acquired.', 'status': 'failed'}
+            current_lock = read_lock(home)
+            if target.is_dir():
+                backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}), all_copies=True)
+            else:
+                backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        except OSError:
+            return 1, {'message': 'Current skill is missing or unreadable.', 'status': 'failed'}
         destinations = [target] + [Path(path) for path in copies] + [Path(link['path']) for link in links]
         created = [path for path in destinations if not os.path.lexists(path)]
         lock_file = home / '.agents/.skill-lock.json'
@@ -222,8 +269,9 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
             snapshots = {path: path.read_bytes() if path.exists() else None for path in (lock_file, state_file)}
         except OSError:
             return 1, {'message': 'Cannot snapshot persistence files.', 'status': 'failed'}
+        displaced = []
         try:
-            restore_backup(chosen, target)
+            restore_backup(chosen, target, displaced)
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
             state = read_json(state_dir / 'state.json', {})
@@ -249,6 +297,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
                             path.unlink()
                     elif not path.exists() or path.read_bytes() != original:
                         path.write_bytes(original)
+                undo_displacements(displaced)
                 for path in reversed(created):
                     if is_link(path):
                         unlink_link(path)

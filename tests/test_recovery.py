@@ -2,6 +2,116 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_restore_never_follows_directory_or_file_symlinks(self):
+        from rtb_ui.backup import restore_skill
+        (self.skill / 'file.txt').write_text('saved', encoding='utf-8')
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        outside = self.home / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_text('untouched', encoding='utf-8')
+        (self.skill / 'file.txt').unlink()
+        try:
+            os.symlink(outside, self.skill / 'linked-dir', target_is_directory=True)
+            os.symlink(outside / 'keep.txt', self.skill / 'file.txt')
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        restore_skill(backup / 'skill', self.skill)
+        self.assertEqual((outside / 'keep.txt').read_text(encoding='utf-8'), 'untouched')
+        self.assertFalse((self.skill / 'linked-dir').is_symlink())
+        self.assertFalse((self.skill / 'file.txt').is_symlink())
+        self.assertEqual((self.skill / 'file.txt').read_text(encoding='utf-8'), 'saved')
+
+    def test_saved_file_replaces_directory_without_losing_contents(self):
+        from rtb_ui.backup import restore_backup
+        (self.skill / 'reference').write_text('saved', encoding='utf-8')
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        (self.skill / 'reference').unlink()
+        (self.skill / 'reference').mkdir()
+        (self.skill / 'reference' / 'local.txt').write_text('local', encoding='utf-8')
+        restore_backup(backup, self.skill)
+        self.assertEqual((self.skill / 'reference').read_text(encoding='utf-8'), 'saved')
+        preserved = list((self.home / 'state/backups/replaced-files').rglob('local.txt'))
+        self.assertEqual([p.read_text(encoding='utf-8') for p in preserved], ['local'])
+
+    def test_backup_without_lock_file(self):
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {'commit': 'abc'}, save_lock=False)
+        self.assertFalse((backup / 'lock-entry.json').exists())
+        self.assertTrue((backup / 'metadata.json').exists())
+
+    def test_misdirected_and_dangling_links_are_corrected(self):
+        from rtb_ui.backup import restore_backup
+        link = self.home / '.claude/skills/design-review'
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(self.skill, link, target_is_directory=True)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        info = {'hash': module.content_hash(self.skill), 'locations': [{'path': str(link), 'resolved_path': str(self.skill)}]}
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, info, {})
+        other = self.home / 'other'
+        other.mkdir()
+        for destination in (other, self.home / 'missing'):
+            link.unlink()
+            os.symlink(destination, link, target_is_directory=True)
+            restore_backup(backup, self.skill)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), self.skill.resolve())
+
+    def test_failed_rollback_cleans_up_new_primary(self):
+        from rtb_ui import backup as backup_module
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        shutil.rmtree(self.skill)
+        frontmatter = backup_module.frontmatter
+        def fail_target(path, *args):
+            return ['invalid'] if path.resolve() == self.skill.resolve() else frontmatter(path, *args)
+        state = (self.home / 'state/state.json').read_bytes()
+        lock = (self.home / '.agents/.skill-lock.json').read_bytes()
+        with mock.patch.object(backup_module, 'frontmatter', side_effect=fail_target):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (1, '', 'failed'))
+        self.assertFalse(self.skill.exists())
+        self.assertEqual((self.home / 'state/state.json').read_bytes(), state)
+        self.assertEqual((self.home / '.agents/.skill-lock.json').read_bytes(), lock)
+
+    def test_unreadable_primary_hash_is_reported_as_divergence(self):
+        from rtb_ui import backup as backup_module
+        for error in (FileNotFoundError('missing'), PermissionError('unreadable')):
+            with self.subTest(error=type(error).__name__), mock.patch.object(backup_module, 'content_hash', side_effect=error):
+                problems = backup_module.divergent_copies({'locations': [], 'agent_copies': []}, self.skill)
+                self.assertTrue(problems)
+                self.assertIn('unreadable', problems[0])
+
+    def test_rollback_unreadable_discovery_is_clean_failure(self):
+        from rtb_ui import backup as backup_module
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        state = (self.home / 'state/state.json').read_bytes()
+        lock = (self.home / '.agents/.skill-lock.json').read_bytes()
+        for error in (FileNotFoundError('missing'), PermissionError('unreadable')):
+            with self.subTest(error=type(error).__name__):
+                code, result = backup_module.rollback_dependency('design-review', tracked_fn=mock.Mock(side_effect=error))
+                self.assertEqual((code, result['status']), (1, 'failed'))
+                self.assertEqual((self.home / 'state/state.json').read_bytes(), state)
+                self.assertEqual((self.home / '.agents/.skill-lock.json').read_bytes(), lock)
+                self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
+    def test_displaced_directory_returns_after_restore_failure(self):
+        from rtb_ui import backup as backup_module
+        saved = self.skill / 'reference'
+        saved.write_text('saved', encoding='utf-8')
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        saved.unlink()
+        saved.mkdir()
+        (saved / 'local.txt').write_text('local', encoding='utf-8')
+        with mock.patch.object(backup_module.shutil, 'copy2', side_effect=OSError('copy failed')):
+            with self.assertRaises(OSError):
+                backup_module.restore_backup(backup, self.skill)
+        self.assertTrue(saved.is_dir())
+        self.assertEqual((saved / 'local.txt').read_text(encoding='utf-8'), 'local')
+
     def test_restore_preserves_excluded_symlink(self):
         from rtb_ui.backup import restore_skill
         backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
