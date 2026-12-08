@@ -10,7 +10,7 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 |---|---|
 | `status` | `--offline`, `--project <dir>`, `--no-probes` |
 | `doctor` | `--offline`, `--project <dir>`, `--no-probes` |
-| `check` | `--offline`, `--max-age <minutes>`, `--save-cache` |
+| `check` | `--offline`, `--max-age <minutes>`, `--save-cache`, `--policy auto-safe\|check-only` |
 | `update` | `--offline`, `--max-age <minutes>`, `--policy auto-safe\|check-only` |
 | `update-all` | `--offline`, `--policy auto-safe\|check-only`, `--force` |
 | `install` | `--agent-dir <dir>` (repeatable), `--bin-dir <dir>`, `--force` |
@@ -54,7 +54,7 @@ Skills CLI may install independent per-agent copies. Identical copies are inform
 
 ## Decision and safety gates
 
-1. Run `status --json` (or `doctor`) first, then `check`; use `--dry-run` to preview.
+1. Run `status --json` (or `doctor`) first, then `check` under auto-safe or `check --policy check-only` under check-only; use `--dry-run` to preview.
 2. Inspect `deps[]` fields `name, required, status, resolved_path, source, commit, hash, locally_modified, agents, issues` and `tools[]`. Read each selected real resolved SKILL.md before use. `doctor` exits 1 on issues.
 3. Under `auto-safe`, use `update` only for required/approved managed dependencies without local changes, warnings or incompatibility. `check-only` changes no dependencies.
 4. Retain the prior version and request authorization for customization, security warnings or incompatibility. Review new source and content before execution; never bypass security.
@@ -63,4 +63,4 @@ Skills CLI may install independent per-agent copies. Identical copies are inform
 
 Offline, use only the last validated local version and state that updates could not be checked. Missing optional dependencies never block the audit; for missing essential tools state precisely what cannot be verified. `update` touches only dependencies managed by this skill; `update-all` is explicit-only, never normal preflight. Recommend new tools rather than adding dependencies automatically. Runtime updates for Codex, Claude Code, Pi, Gentle Shell and Gentle AI are out of scope.
 
-`check` tries `npx skills@latest check -g` first and falls back to GitHub trees when the manager fails, produces no update or summary result, reports a fatal/error line on stderr, or does not report a source. `update-all` also uses this fallback and skips the update only when every tracked GitHub skill is confirmed current. Each dependency reports its check method. Never bypass manager security. Other managers, including bundled gentle-ui-design, retain their own update mechanism. Run `gentle-ai skill-registry refresh` from the project when appropriate, or `/skill-registry:refresh` in Gentle Shell/Pi. Refresh does not itself execute a skill.
+Under the default auto-safe policy, `check` tries `npx skills@latest check -g` first and falls back to GitHub trees when the manager fails, produces no update or summary result, reports a fatal/error line on stderr, or does not report a source. `update-all` also uses this fallback and skips the update only when every tracked GitHub skill is confirmed current. With `--policy check-only`, `check`, `update`, and `update-all` never execute npx or Skills CLI; they use GitHub tree comparison directly. Each dependency reports its check method in JSON output. Never bypass manager security. Other managers, including bundled gentle-ui-design, retain their own update mechanism. Run `gentle-ai skill-registry refresh` from the project when appropriate, or `/skill-registry:refresh` in Gentle Shell/Pi. Refresh does not itself execute a skill.

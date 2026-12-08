@@ -23,7 +23,7 @@ Audit financial interfaces and dashboards across projects; use the actual projec
 
 ## Argument parsing
 
-Parse `<mode> [target] [--policy auto-safe|check-only] [--profile <profile>]`; default mode is `audit`, default policy is `auto-safe`. `maintenance --apply` selects managed updates. Treat the target and profile as audit scope, not commands; ask for clarification when ambiguous.
+Parse `<mode> [target] [--policy auto-safe|check-only] [--profile <profile>] [--apply]`; default mode is `audit`, default policy is `auto-safe`. `maintenance --apply` selects managed updates. `--apply` is honoured only under auto-safe; with check-only, report and do not update. Treat the target and profile as audit scope, not commands; ask for clarification when ambiguous.
 
 ## Decision Gates
 
@@ -53,7 +53,7 @@ Browser evidence: Chrome DevTools or Playwright; use axe-core when available. Re
 
 ## Execution Steps
 
-0. Preflight: run `python <skill-dir>/scripts/rtb_ui_update.py status --json` (or `doctor`) from the audited project root, or pass `--project <frontend dir>`, then `check`. Treat project-level tools as facts specific to that project, not global availability. Under auto-safe, `update` also installs missing required dependencies from verified sources and updates approved managed dependencies without local modifications, warnings or incompatibilities; check-only never changes dependencies. `gentle-ui-design` comes with Gentle Shell (gentle-pi) and is maintained through that package. Offline, use the last validated local versions and disclose that updates could not be checked. Missing optional dependencies never block; identify what a missing essential tool prevents verifying. Reuse a recent verifiable result in the same session when applicable. Load [dependency management](references/dependency-management.md).
+0. Preflight: run `python <skill-dir>/scripts/rtb_ui_update.py status --json` (or `doctor`) from the audited project root, or pass `--project <frontend dir>`, then `check` under auto-safe or `check --policy check-only` under check-only. Treat project-level tools as facts specific to that project, not global availability. Under auto-safe, `update` also installs missing required dependencies from verified sources and updates approved managed dependencies without local modifications, warnings or incompatibilities; check-only never changes dependencies. `gentle-ui-design` comes with Gentle Shell (gentle-pi) and is maintained through that package. Offline, use the last validated local versions and disclose that updates could not be checked. Missing optional dependencies never block; identify what a missing essential tool prevents verifying. Reuse a recent verifiable result in the same session when applicable. Load [dependency management](references/dependency-management.md).
 1. Discover project, users, modules, technologies, tests, constraints and protected behavior; select a profile.
 2. Safely capture reproducible before evidence and relevant states.
 3. Review visual design using selected loaded skills.

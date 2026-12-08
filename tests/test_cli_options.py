@@ -49,7 +49,7 @@ class CliOptionsTests(unittest.TestCase):
         accepted = {
             'status': {'--json', '--dry-run', '--offline', '--project', '--no-probes'},
             'doctor': {'--json', '--dry-run', '--offline', '--project', '--no-probes'},
-            'check': {'--json', '--dry-run', '--offline', '--max-age', '--save-cache'},
+            'check': {'--json', '--dry-run', '--offline', '--max-age', '--save-cache', '--policy'},
             'update': {'--json', '--dry-run', '--offline', '--max-age', '--policy'},
             'update-all': {'--json', '--dry-run', '--offline', '--policy', '--force'},
             'install': {'--json', '--dry-run', '--agent-dir', '--bin-dir', '--force'},

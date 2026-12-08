@@ -104,7 +104,7 @@ def main(argv=None):
         'project': set(('status', 'doctor')),
         'no_probes': set(('status', 'doctor')),
         'max_age': set(('check', 'update')),
-        'policy': set(('update', 'update-all')),
+        'policy': set(('check', 'update', 'update-all')),
     }
 
     def common_options(command=None):
@@ -120,7 +120,7 @@ def main(argv=None):
         add('--project', help='inspect this project directory; otherwise detect the current Git repository')
         add('--no-probes', action='store_true')
         add('--max-age', type=float, metavar='MINUTES', help='reuse a recent check for up to MINUTES')
-        add('--policy', choices=['auto-safe', 'check-only'])
+        add('--policy', choices=['auto-safe', 'check-only'], help='auto-safe (default) or check-only (GitHub comparison; never run Skills CLI)')
         return common
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[common_options()])
@@ -160,7 +160,7 @@ def main(argv=None):
             print(data['message'])
         return code
     if args.command == 'check' or (args.command in ('update', 'update-all') and getattr(args, 'policy', 'auto-safe') == 'check-only'):
-        data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None), save_cache=getattr(args, 'save_cache', False))
+        data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None), use_manager=getattr(args, 'policy', 'auto-safe') != 'check-only', save_cache=getattr(args, 'save_cache', False))
         if args.command == 'update':
             manifest = read_json(MANIFEST, {})
             by_name = {dep['name']: dep for dep in manifest['dependencies']}

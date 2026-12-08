@@ -91,7 +91,7 @@ After installation or updates, use `/reload` or restart Pi/Gentle Shell, then `/
 
 ## Limitations
 
-- This tool tries Skills CLI `check` first and falls back to the GitHub trees API when the manager fails or does not report a source; unauthenticated GitHub requests are limited to 60 per hour. Offline or failed checks are unknown, not up to date.
+- By default this tool tries Skills CLI `check` first and falls back to the GitHub trees API when the manager fails or does not report a source; `--policy check-only` uses GitHub directly without executing npx for `check`, `update`, and `update-all`; unauthenticated GitHub requests are limited to 60 per hour. Offline or failed checks are unknown, not up to date.
 - Skills CLI can create separate per-agent copies on Windows. Divergent copies or stubs need attention and can block updates.
 - `gentle-ui-design` is not natively available to Codex or Claude Code; resolve and load its actual package path where available.
 - DOM-based inspection can miss Canvas and WebGL content; supplement it with screenshots, visual checks and profiling.
