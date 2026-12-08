@@ -369,7 +369,7 @@ def manager_check():
         result = subprocess.run([executable, 'skills@latest', 'check', '-g'], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
                                 timeout=180, check=False)
-        return result.stdout if result.returncode == 0 else None
+        return result
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -390,15 +390,15 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
         try:
             age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
             if 0 <= age <= max_age * 60:
-                return {**cached, 'reused': True}
+                return {'manager_exit_code': None, **cached, 'reused': True}
         except (KeyError, TypeError, ValueError):
             pass
     manifest = read_json(MANIFEST, {})
     lock = read_lock(home)
     inventory = collect(dry_run=True, no_probes=True)
     installed = {dep['name']: dep for dep in inventory['deps']}
-    manager_output = manager_check() if use_manager and not offline else None
-    checked_sources, updates = parse_manager_check(manager_output) if manager_output is not None else (set(), set())
+    manager_result = manager_check() if use_manager and not offline else None
+    checked_sources, updates = parse_manager_check(manager_result.stdout) if manager_result is not None else (set(), set())
     checked_sources = {source.lower() for source in checked_sources}
     trees = {}
     entries = []
@@ -439,6 +439,7 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
                         item['update_status'] = 'up_to_date' if match['sha'] == old_hash else 'update_available'
         entries.append(item)
     result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
+              'manager_exit_code': manager_result.returncode if manager_result is not None else None,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
     if not dry_run and not offline:
@@ -1111,6 +1112,9 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='replace')
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--dry-run', action='store_true', default=argparse.SUPPRESS)

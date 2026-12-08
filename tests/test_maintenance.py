@@ -6,6 +6,7 @@ import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import time
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'rtb-financial-ui-audit/scripts/r
 spec = importlib.util.spec_from_file_location('rtb_update', SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+REAL_MANAGER_CHECK = module.manager_check
 
 
 class ManagerParserTests(unittest.TestCase):
@@ -60,6 +62,53 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return json.loads(out.getvalue())
 
+    def test_manager_exit_codes_and_unparseable_fallback(self):
+        output = 'Checking skills from source: owner/repo\n↑ visualization has an update\n'
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}]}
+        for exit_code, text, method in ((0, output, 'manager'), (1, output, 'manager'), (1, 'unsupported command', 'github')):
+            with self.subTest(exit_code=exit_code, method=method), mock.patch.object(module.shutil, 'which', return_value='fake-npx'), mock.patch.object(module.subprocess, 'run', return_value=subprocess.CompletedProcess([], exit_code, text, '')) as run, mock.patch.object(module, 'manager_check', REAL_MANAGER_CHECK), mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+                data = self.run_check('--dry-run')
+                dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+                self.assertEqual((dep['check_method'], dep['update_status']), (method, 'update_available' if method == 'manager' else 'up_to_date'))
+                self.assertEqual(data['manager_exit_code'], exit_code)
+                self.assertEqual(run.call_args.kwargs['encoding'], 'utf-8')
+                self.assertEqual(run.call_args.kwargs['errors'], 'replace')
+                self.assertEqual(fetch.call_count, 0 if method == 'manager' else 1)
+
+    def test_cp1252_cli_with_utf8_manager_output(self):
+        home = self.home / '↑'
+        home.mkdir()
+        lock = home / '.agents/.skill-lock.json'
+        lock.parent.mkdir()
+        lock.write_text(json.dumps({'skills': {'visualization': {'source': 'owner/repo'}}}), encoding='utf-8')
+        skill = home / '.agents/skills/visualization'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('---\nname: visualization\ndescription: fixture\n---\n', encoding='utf-8')
+        code = """import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location('update', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.shutil.which = lambda name: 'fake-npx' if name == 'npx' else None
+def fake_run(args, **kw):
+    raw = b'Checking skills from source: owner/repo\\n\\xe2\\x86\\x91 visualization has an update\\n'
+    return subprocess.CompletedProcess(args, 1, raw.decode(kw['encoding'], kw['errors']), '')
+m.subprocess.run = fake_run
+sys.exit(m.main(sys.argv[2:]))
+"""
+        env = os.environ.copy()
+        env.update(RTB_UI_AUDIT_USER_HOME=str(home), RTB_UI_AUDIT_HOME=str(home / 'state'), PYTHONIOENCODING='cp1252')
+        for args in (['check', '--json', '--dry-run'], ['status', '--dry-run', '--no-probes']):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, '-c', code, str(SCRIPT), *args], env=env, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b'')
+                if '--json' in args:
+                    data = json.loads(result.stdout.decode('cp1252'))
+                    dep = next(d for d in data['deps'] if d['name'] == 'visualization')
+                    self.assertEqual((dep['check_method'], dep['update_status'], data['manager_exit_code']), ('manager', 'update_available', 1))
+                else:
+                    self.assertIn(b'visualization', result.stdout)
+        self.assertFalse((home / 'state').exists())
+
     def test_manager_first_and_fallback(self):
         output = 'Checking skills from source: atlassian-labs/data-visualization-skill\n↑ visualization has an update\nChecking skills from source: nexu-io/open-design\n'
         lock = self.home / '.agents/.skill-lock.json'
@@ -67,7 +116,7 @@ class CheckTests(unittest.TestCase):
         data['skills']['visualization']['source'] = 'atlassian-labs/data-visualization-skill'
         data['skills']['design-review']['source'] = 'nexu-io/open-design'
         lock.write_text(json.dumps(data), encoding='utf-8')
-        with mock.patch.object(module, 'manager_check', return_value=output), mock.patch.object(module, 'fetch_tree') as fetch:
+        with mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], 0, output, '')), mock.patch.object(module, 'fetch_tree') as fetch:
             result = self.run_check('--dry-run')
             deps = {d['name']: d for d in result['deps']}
             self.assertEqual((deps['visualization']['update_status'], deps['visualization']['check_method']), ('update_available', 'manager'))
