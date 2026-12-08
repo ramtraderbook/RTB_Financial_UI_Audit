@@ -8,7 +8,7 @@ import shutil
 import uuid
 
 from .hashing import QUERY_SECRET_PATTERN, content_hash, excluded_entry, redact_lock_entry
-from .install import create_discovery_link
+from .install import create_discovery_link, is_junction
 from .paths import MANIFEST, expand_path, same_real_path, user_home
 from .resolver import frontmatter, read_lock, resolve_dependency
 from .state import append_log, maintenance_lock, read_json, record_baseline, write_state
@@ -24,7 +24,7 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     backup = state_dir / 'backups' / name / stamp
     backup.mkdir(parents=True)
-    shutil.copytree(target, backup / 'skill', ignore=lambda root, names: [name for name in names if excluded_entry(Path(root) / name)])
+    shutil.copytree(target, backup / 'skill', ignore=lambda root, names: [name for name in names if excluded_entry(Path(root) / name) or is_junction(Path(root) / name)])
     copies = []
     seen = set()
     for copy in info.get('agent_copies', []):
@@ -32,23 +32,23 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
         if (all_copies or copy.get('identical')) and str(path) not in seen:
             seen.add(str(path))
             index = len(copies)
-            shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
+            shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n) or is_junction(Path(root) / n)])
             copies.append(str(path))
     if save_lock:
         (backup / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(lock_entry), indent=2) + '\n', encoding='utf-8')
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
-             if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
+             if Path(loc['path']).is_symlink() or is_junction(Path(loc['path']))]
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
     (backup / 'metadata.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(metadata, indent=2)) + '\n', encoding='utf-8')
     return backup, stamp
 
 
 def is_link(path):
-    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _: False)(path)
+    return os.path.islink(path) or is_junction(path)
 
 
 def unlink_link(path):
-    if getattr(os.path, 'isjunction', lambda _: False)(path):
+    if is_junction(path):
         path.rmdir()
     else:
         path.unlink()
@@ -75,7 +75,7 @@ def restore_skill(source, target, recovery=None, displaced=None):
     def restore_dir(src, dst):
         for entry in dst.iterdir():
             saved = src / entry.name
-            if excluded_entry(saved):
+            if excluded_entry(saved) or is_junction(saved):
                 continue
             if is_link(entry):
                 unlink_link(entry)
@@ -99,7 +99,7 @@ def restore_skill(source, target, recovery=None, displaced=None):
                 entry.unlink()
         for saved in src.iterdir():
             dest = dst / saved.name
-            if excluded_entry(dest):
+            if excluded_entry(saved) or is_junction(saved) or excluded_entry(dest):
                 continue
             if is_link(dest):
                 unlink_link(dest)
@@ -109,6 +109,8 @@ def restore_skill(source, target, recovery=None, displaced=None):
                 dest.mkdir(exist_ok=True)
                 restore_dir(saved, dest)
             else:
+                if dest.exists():
+                    dest.unlink()
                 shutil.copy2(saved, dest)
     restore_dir(source, target)
 
@@ -142,7 +144,7 @@ def _restore_backup(backup, target, displaced):
         restore_skill(backup / 'copies' / str(index), Path(path), recovery, displaced)
     for index, link in enumerate(metadata.get('links', [])):
         path = Path(link['path'])
-        is_link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
+        is_link = path.is_symlink() or is_junction(path)
         if path.is_dir() and not is_link:
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
             quarantine = backup.parents[2] / 'backups' / 'replaced-links' / stamp
@@ -172,7 +174,7 @@ def _restore_backup(backup, target, displaced):
                     unlink_link(temporary)
         elif not path.exists() and not is_link:
             create_discovery_link(path, Path(link['target']))
-        if not path.exists() or not (path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)) or not same_real_path(path, link['target']):
+        if not path.exists() or not (path.is_symlink() or is_junction(path)) or not same_real_path(path, link['target']):
             raise ValueError('discovery link could not be restored')
 
 
@@ -226,13 +228,15 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
     roots = [Path(expand_path(root, home)).resolve() for paths in manifest['agent_discovery'].values()
              for root in paths if expand_path(root, home)]
     allowed = any(root.is_relative_to(home.resolve()) and target.resolve().is_relative_to(root) and target.resolve() != root for root in roots)
+    if not info['resolved_path'] and (target.name not in [name] + dep.get('aliases', []) or target.parent.resolve() not in roots):
+        allowed = False
     if not target.is_absolute() or not allowed or metadata.get('name') != name or metadata.get('resolved_path') != str(target) or chosen.is_symlink() or not (chosen / 'skill').is_dir() or frontmatter(chosen / 'skill', name, dep.get('aliases', [])):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}
     copies = metadata.get('copies', [])
     if not isinstance(copies, list) or any(
             not isinstance(value, str) or not Path(value).is_absolute()
             or Path(value).name != name or Path(value).parent.resolve() not in roots
-            or Path(value).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(value)
+            or Path(value).is_symlink() or is_junction(Path(value))
             or not (chosen / 'copies' / str(index)).is_dir()
             for index, value in enumerate(copies)):
         return 1, {'message': 'Backup or current skill is invalid.', 'status': 'failed'}

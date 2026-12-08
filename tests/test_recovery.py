@@ -2,6 +2,39 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_corrupt_lock_is_not_empty_inventory(self):
+        from rtb_ui.resolver import read_lock
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text('{broken', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            read_lock(self.home)
+
+    def test_restore_does_not_modify_hard_link_peer(self):
+        from rtb_ui.backup import restore_skill
+        source = self.home / 'saved'
+        source.mkdir()
+        (source / 'file.txt').write_text('saved', encoding='utf-8')
+        peer = self.home / 'peer.txt'
+        peer.write_text('original', encoding='utf-8')
+        os.link(peer, self.skill / 'file.txt')
+        restore_skill(source, self.skill)
+        self.assertEqual(peer.read_text(encoding='utf-8'), 'original')
+        self.assertEqual((self.skill / 'file.txt').read_text(encoding='utf-8'), 'saved')
+
+    def test_restore_does_not_follow_saved_symlink(self):
+        from rtb_ui.backup import restore_skill
+        source = self.home / 'saved'
+        source.mkdir()
+        peer = self.home / 'peer.txt'
+        peer.write_text('outside', encoding='utf-8')
+        try:
+            os.symlink(peer, source / 'linked.txt')
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        restore_skill(source, self.skill)
+        self.assertFalse((self.skill / 'linked.txt').exists())
+
     def test_restore_never_follows_directory_or_file_symlinks(self):
         from rtb_ui.backup import restore_skill
         (self.skill / 'file.txt').write_text('saved', encoding='utf-8')

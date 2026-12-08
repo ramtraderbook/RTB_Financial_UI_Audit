@@ -1,5 +1,6 @@
 """Dependency discovery and validation."""
 import glob
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,13 @@ from .state import read_json
 
 
 def read_lock(home):
-    data = read_json(home / '.agents' / '.skill-lock.json', {})
+    path = home / '.agents' / '.skill-lock.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'Invalid skill lock: {exc}') from exc
     if not isinstance(data, dict) or not isinstance(data.get('skills', {}), dict):
         raise ValueError('Invalid skill lock: expected an object with a skills object')
     skills = data.get('skills', {})
