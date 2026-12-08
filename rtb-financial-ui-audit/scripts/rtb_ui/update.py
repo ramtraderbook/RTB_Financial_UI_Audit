@@ -1,0 +1,187 @@
+"""Update approved dependencies, including missing installations."""
+import datetime
+import glob
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+
+
+def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
+    home = api['user_home']()
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    lock_path = None if dry_run else api['maintenance_lock'](state_dir)
+    if not dry_run and lock_path is None:
+        return 3, {'message': 'Another maintenance operation holds the lock.', 'deps': []}
+    try:
+        checked = api['check_updates'](dry_run=dry_run, offline=offline, max_age=max_age)
+        inventory = api['collect'](dry_run=True, no_probes=True)
+        manifest = api['read_json'](api['MANIFEST'], {})
+        state = api['read_json'](state_dir / 'state.json', {})
+        baselines = state.setdefault('baselines', {})
+        lock = api['read_lock'](home)
+        status = {item['name']: item['update_status'] for item in checked['deps']}
+        local = {item['name']: item for item in inventory['deps']}
+        results = []
+        failed = False
+        updated = False
+        for dep in manifest['dependencies']:
+            name = dep['name']
+            info = local[name]
+            if not info['locations'] and dep.get('required') and dep['install_method'] == 'gentle-pi-package':
+                results.append({'name': name, 'status': 'missing: install/update Gentle Shell (gentle-pi)'})
+                continue
+            if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
+                continue
+            item = {'name': name}
+            results.append(item)
+            valid_location = any(not loc['issues'] for loc in info['locations'])
+            if not valid_location:
+                existing = []
+                for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
+                    for alias in [name] + dep.get('aliases', []):
+                        expanded = api['expand_path'](template.replace('{name}', alias), home)
+                        if expanded:
+                            existing.extend(Path(p) for p in sorted(glob.glob(expanded)))
+                            candidate = Path(expanded)
+                            if not glob.has_magic(expanded) and candidate.is_symlink() and candidate not in existing:
+                                existing.append(candidate)
+                if existing:
+                    item.update(status='needs_authorization', reason=f'invalid existing copy at {existing[0]}')
+                    continue
+            if not info['locations'] and dep.get('required'):
+                source = dep.get('upstream_repo', '')
+                match = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', source)
+                skill_id = dep.get('skill_id', '')
+                agents = [agent for agent in ('codex', 'claude-code') if agent in dep.get('agents', [])]
+                if not match or not re.fullmatch(r'[A-Za-z0-9_-]+', skill_id) or not agents or any(v['broken_links'] for v in info['agents'].values()):
+                    item.update(status='needs_authorization', reason='unverified source, skill id, agents or conflicting discovery link')
+                    continue
+                command = ['npx', 'skills@latest', 'add', match.group(1), '--skill', skill_id, '-g']
+                for agent in agents:
+                    command.extend(['-a', agent])
+                command.append('-y')
+                item['command'] = command
+                if offline:
+                    item.update(status='skipped', reason='offline')
+                    continue
+                if dry_run:
+                    item['status'] = 'planned'
+                    continue
+                candidates = set()
+                for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
+                    for alias in [name] + dep.get('aliases', []):
+                        expanded = api['expand_path'](template.replace('{name}', alias), home)
+                        if expanded and not glob.has_magic(expanded):
+                            candidates.add(Path(expanded))
+                existed = {p for p in candidates if os.path.lexists(p)}
+                manager_lock = home / '.agents/.skill-lock.json'
+                original_lock = manager_lock.read_bytes() if manager_lock.is_file() else None
+                warnings = []; warning_markers = []
+                try:
+                    code = api['run_command'](command)
+                    warnings = getattr(code, 'warning_lines', [])
+                    warning_markers = getattr(code, 'warning_markers', [])
+                    new_lock = api['read_lock'](home)
+                    installed = api['resolve_dependency'](dep, manifest, home, new_lock, {})
+                    valid = (code == 0 and not warnings and installed['resolved_path'] and not installed['issues']
+                             and name in new_lock and all(installed['agents'][agent]['visible'] for agent in agents))
+                except Exception:
+                    valid = False
+                if not valid:
+                    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+                    quarantine = state_dir / 'backups' / 'rejected-installs' / stamp
+                    for index, path in enumerate(sorted(candidates - existed, key=str)):
+                        if os.path.lexists(path):
+                            quarantine.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(path), str(quarantine / str(index)))
+                    if original_lock is not None:
+                        manager_lock.parent.mkdir(parents=True, exist_ok=True)
+                        manager_lock.write_bytes(original_lock)
+                    elif os.path.lexists(manager_lock):
+                        quarantine.mkdir(parents=True, exist_ok=True)
+                        rejected_entry = api['read_lock'](home).get(name, {})
+                        (quarantine / 'lock-entry.json').write_text(json.dumps(api['redact_lock_entry'](rejected_entry), indent=2) + '\n', encoding='utf-8')
+                        manager_lock.unlink()
+                    item.update(status='needs_authorization' if warnings else 'failed', reason='manager reported warnings' if warnings else 'installation or validation failed')
+                    if warnings:
+                        item.update(warning_lines=warnings, warning_markers=warning_markers)
+                    failed = True
+                else:
+                    api['record_baseline'](state, name, installed['hash'])
+                    state.pop('last_check', None)
+                    api['write_state'](state_dir, state)
+                    item['status'] = 'installed'
+                    updated = True
+                api['append_log'](state_dir, name, item['status'], datetime.datetime.now(datetime.timezone.utc).isoformat())
+                continue
+            if name not in lock or not lock[name].get('skillFolderHash'):
+                item.update(status='needs_authorization', reason='lock entry missing')
+                continue
+            expected_source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
+            if lock[name].get('source', '').lower() != expected_source.lower():
+                item.update(status='needs_authorization', reason='lock source does not match verified manifest source')
+                continue
+            unsafe = [issue for issue in info['issues'] if issue in ('locally_modified', 'stub', 'divergent', 'duplicate', 'missing', 'invalid frontmatter', 'invalid name', 'missing description', 'unreadable')]
+            if not info['resolved_path'] or name not in baselines or unsafe:
+                item.update(status='needs_authorization', reason=', '.join(unsafe) or 'validated baseline missing')
+                continue
+            available = status.get(name, 'unknown')
+            if available != 'update_available':
+                item.update(status='skipped', reason=available)
+                continue
+            command = ['npx', 'skills@latest', 'update', name, '-g', '-y']
+            item['command'] = command
+            if dry_run:
+                item['status'] = 'planned'
+                continue
+            target = Path(info['resolved_path'])
+            backup, stamp = api['backup_skill'](state_dir, name, target, info, lock[name])
+            expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
+            original_lock_path = home / '.agents/.skill-lock.json'
+            original_lock = original_lock_path.read_bytes()
+            warnings = []; warning_markers = []
+            try:
+                code = api['run_command'](command)
+                warnings = getattr(code, 'warning_lines', [])
+                warning_markers = getattr(code, 'warning_markers', [])
+                valid = code == 0 and not warnings and not api['frontmatter'](target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+                copy_problems = api['divergent_copies'](info, target) if valid else []
+            except Exception:
+                valid = False
+                copy_problems = []
+            if copy_problems or not valid:
+                api['restore_backup'](backup, target)
+                original_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                original_lock_path.write_bytes(original_lock)
+                reason = 'manager reported warnings' if warnings else '; '.join(copy_problems) if copy_problems else 'update or validation failed; backup restored'
+                item.update(status='needs_authorization' if warnings else 'failed', reason=reason, backup=str(backup))
+                if warnings:
+                    item.update(warning_lines=warnings, warning_markers=warning_markers)
+                failed = True
+            else:
+                api['record_baseline'](state, name, api['content_hash'](target))
+                state.pop('last_check', None)
+                api['write_state'](state_dir, state)
+                item.update(status='updated', backup=str(backup))
+                updated = True
+            api['append_log'](state_dir, name, item['status'], stamp)
+        message = 'Update completed.'
+        if checked['offline']:
+            message += ' Offline: upstream updates could not be fully checked; unknown updates were skipped.'
+        refresh = 'not needed'
+        if updated:
+            refresh = 'unavailable'
+            if shutil.which('gentle-ai'):
+                try:
+                    refresh = 'ok' if api['run_command'](['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
+                except OSError:
+                    refresh = 'failed'
+            message += ' Pi/Gentle Shell sessions need /reload or restart and /skill-registry:refresh.'
+        return (1 if failed else 0), {'deps': results, 'offline': checked['offline'], 'message': message, 'registry_refresh': refresh}
+    finally:
+        if lock_path is not None:
+            lock_path.unlink(missing_ok=True)
+
+
