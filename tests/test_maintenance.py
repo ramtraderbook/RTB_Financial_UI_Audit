@@ -63,6 +63,179 @@ class CheckTests(unittest.TestCase):
             self.assertIn('offline', data['message'].lower())
             self.assertEqual(fetch.call_count, 1)
 
+    def test_check_cache_invalidated_by_lock_change(self):
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
+        with mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
+            self.run_check()
+            lock = self.home / '.agents/.skill-lock.json'
+            data = json.loads(lock.read_text(encoding='utf-8'))
+            data['skills']['design-review']['skillFolderHash'] = 'new'
+            lock.write_text(json.dumps(data), encoding='utf-8')
+            result = self.run_check('--max-age', '10')
+            self.assertFalse(result['reused'])
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(next(d for d in result['deps'] if d['name'] == 'design-review')['update_status'], 'up_to_date')
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        CheckTests.setUp(self)
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['source'] = 'nexu-io/open-design'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        self.skill = self.home / '.agents/skills/design-review'
+        self.skill.mkdir(parents=True)
+        self.original = '---\nname: design-review\ndescription: Good skill\n---\nOriginal\n'
+        (self.skill / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        module.collect(no_probes=True)
+        self.tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
+
+    def run_update(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update', '--json', *args])
+        self.assertEqual(err.getvalue(), '')
+        return code, json.loads(out.getvalue())
+
+    def test_update_success_backup_baseline_refresh_and_idempotence(self):
+        calls = []
+        def runner(command):
+            calls.append(command)
+            if command[0] == 'npx':
+                (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+                lock = self.home / '.agents/.skill-lock.json'
+                data = json.loads(lock.read_text(encoding='utf-8'))
+                data['skills']['design-review']['skillFolderHash'] = 'new'
+                lock.write_text(json.dumps(data), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner, create=True), mock.patch.object(module.shutil, 'which', side_effect=lambda name: 'gentle-ai' if name == 'gentle-ai' else None):
+            code, result = self.run_update()
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, [['npx', 'skills@latest', 'update', 'design-review', '-g', '-y'], ['gentle-ai', 'skill-registry', 'refresh']])
+            self.assertIn('/reload', result['message'])
+            backups = list((self.home / 'state/backups/design-review').iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / 'skill/SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertTrue((backups[0] / 'metadata.json').is_file())
+            self.assertEqual(json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))['baselines']['design-review'], module.content_hash(self.skill))
+            log = self.home / 'state/logs/maintenance.log'
+            records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([(r['name'], r['status']) for r in records], [('design-review', 'updated')])
+            code, _ = self.run_update()
+            self.assertEqual(code, 0)
+            self.assertEqual(len(list((self.home / 'state/backups/design-review').iterdir())), 1)
+            self.assertEqual(len(calls), 2)
+
+    def test_modified_and_unknown_are_skipped(self):
+        (self.skill / 'SKILL.md').write_text(self.original + 'local', encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, data = self.run_update()
+            self.assertEqual(code, 0)
+            result = next(d for d in data['deps'] if d['name'] == 'design-review')
+            self.assertEqual(result['status'], 'needs_authorization')
+            runner.assert_not_called()
+            self.assertFalse((self.home / 'state/backups').exists())
+
+    def test_unverified_source_is_not_updated(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['source'] = 'unexpected/repo'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, result = self.run_update()
+            self.assertEqual(code, 0)
+            item = next(d for d in result['deps'] if d['name'] == 'design-review')
+            self.assertEqual(item['status'], 'needs_authorization')
+            self.assertIn('source', item['reason'])
+            runner.assert_not_called()
+
+    def test_stub_divergent_missing_lock_and_unknown_are_never_updated(self):
+        stub = self.home / '.claude/skills/design-review'
+        stub.mkdir(parents=True)
+        (stub / 'SKILL.md').write_text('---\nname: design-review\ndescription: Catalog-only\n---\n', encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills'].pop('visualization')
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, result = self.run_update()
+            self.assertEqual(code, 0)
+            deps = {d['name']: d for d in result['deps']}
+            self.assertEqual(deps['design-review']['status'], 'needs_authorization')
+            self.assertIn('stub', deps['design-review']['reason'])
+            self.assertIn('divergent', deps['design-review']['reason'])
+            self.assertEqual(deps['visualization']['status'], 'needs_authorization')
+            runner.assert_not_called()
+            self.assertFalse((self.home / 'state/backups').exists())
+
+    def test_unknown_and_check_only_do_not_run_update(self):
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, data = self.run_update()
+            self.assertEqual(code, 0)
+            dep = next(d for d in data['deps'] if d['name'] == 'design-review')
+            self.assertEqual((dep['status'], dep['reason']), ('skipped', 'unknown'))
+            code, data = self.run_update('--policy', 'check-only', '--dry-run')
+            self.assertEqual(code, 0)
+            self.assertTrue(data['offline'])
+            runner.assert_not_called()
+
+    def test_stale_lock_is_reclaimed(self):
+        import time
+        lock = self.home / 'state/lock'
+        lock.write_text('{}', encoding='utf-8')
+        os.utime(lock, (time.time() - 7300, time.time() - 7300))
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, _ = self.run_update()
+            self.assertEqual(code, 0)
+            self.assertFalse(lock.exists())
+            runner.assert_not_called()
+
+    def test_failed_validation_restores(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original_lock = lock.read_bytes()
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner, create=True):
+            code, data = self.run_update()
+            self.assertNotEqual(code, 0)
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertEqual(lock.read_bytes(), original_lock)
+            self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+
+    def test_missing_expected_file_triggers_restore(self):
+        extra = self.skill / 'reference.md'
+        extra.write_text('reference', encoding='utf-8')
+        module.collect(no_probes=True)
+        state_path = self.home / 'state/state.json'
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state['baselines']['design-review'] = module.content_hash(self.skill)
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        def runner(command):
+            extra.unlink()
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+            self.assertEqual(code, 1)
+            self.assertEqual(extra.read_text(encoding='utf-8'), 'reference')
+            self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+
+    def test_dry_run_and_lock_contention(self):
+        state = self.home / 'state'
+        before = (state / 'state.json').read_bytes()
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', create=True) as runner:
+            code, data = self.run_update('--dry-run')
+            self.assertEqual(code, 0)
+            self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'planned')
+            self.assertEqual((state / 'state.json').read_bytes(), before)
+            self.assertFalse((state / 'backups').exists())
+            (state / 'lock').write_text(json.dumps({'pid': 123, 'timestamp': '2099-01-01T00:00:00+00:00'}), encoding='utf-8')
+            code, _ = self.run_update()
+            self.assertEqual(code, 3)
+            runner.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

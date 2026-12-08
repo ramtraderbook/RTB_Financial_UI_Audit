@@ -212,6 +212,11 @@ def tool_status(manifest, home, disabled, project=None):
     return tools
 
 
+def write_state(state_dir, state):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / 'state.json').write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+
+
 def collect(dry_run=False, project=None, no_probes=False):
     manifest = read_json(MANIFEST, {})
     home = user_home()
@@ -226,8 +231,7 @@ def collect(dry_run=False, project=None, no_probes=False):
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True
     if changed and not dry_run:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        write_state(state_dir, state)
     self_dep = manifest['self']
     disabled = no_probes or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
@@ -301,7 +305,12 @@ def check_updates(dry_run=False, offline=False, max_age=None):
     state = read_json(state_path, {})
     now = datetime.datetime.now(datetime.timezone.utc)
     cached = state.get('last_check')
-    if max_age is not None and not offline and isinstance(cached, dict):
+    lock_path = home / '.agents' / '.skill-lock.json'
+    try:
+        lock_digest = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+    except OSError:
+        lock_digest = None
+    if max_age is not None and not offline and isinstance(cached, dict) and cached.get('lock_digest') == lock_digest:
         try:
             age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
             if 0 <= age <= max_age * 60:
@@ -346,14 +355,144 @@ def check_updates(dry_run=False, offline=False, max_age=None):
                     if match and match.get('sha'):
                         item['update_status'] = 'up_to_date' if match['sha'] == old_hash else 'update_available'
         entries.append(item)
-    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable,
+    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable, 'lock_digest': lock_digest,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
     if not dry_run:
         state['last_check'] = result
-        state_dir.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        write_state(state_dir, state)
     return result
+
+
+def run_command(command):
+    """Injectable CLI runner; never print captured CLI output or environment."""
+    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+
+
+def maintenance_lock(state_dir):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / 'lock'
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                age = datetime.datetime.now().timestamp() - path.stat().st_mtime
+                if age <= 7200:
+                    return None
+                guard = state_dir / 'lock.reclaim'
+                try:
+                    guard_fd = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    return None
+                try:
+                    os.close(guard_fd)
+                    if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
+                        return None
+                    path.unlink()
+                finally:
+                    guard.unlink(missing_ok=True)
+            except FileNotFoundError:
+                continue
+        else:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump({'pid': os.getpid(), 'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat()}, stream)
+            return path
+    return None
+
+
+def update_dependencies(dry_run=False, offline=False, max_age=None):
+    home = user_home()
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    lock_path = None if dry_run else maintenance_lock(state_dir)
+    if not dry_run and lock_path is None:
+        return 3, {'message': 'Another maintenance operation holds the lock.', 'deps': []}
+    try:
+        checked = check_updates(dry_run=dry_run, offline=offline, max_age=max_age)
+        inventory = collect(dry_run=True, no_probes=True)
+        manifest = read_json(MANIFEST, {})
+        state = read_json(state_dir / 'state.json', {})
+        baselines = state.get('baselines', {})
+        lock = read_lock(home)
+        status = {item['name']: item['update_status'] for item in checked['deps']}
+        local = {item['name']: item for item in inventory['deps']}
+        results = []
+        failed = False
+        updated = False
+        for dep in manifest['dependencies']:
+            if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
+                continue
+            name = dep['name']
+            info = local[name]
+            item = {'name': name}
+            results.append(item)
+            if name not in lock or not lock[name].get('skillFolderHash'):
+                item.update(status='needs_authorization', reason='lock entry missing')
+                continue
+            expected_source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
+            if lock[name].get('source', '').lower() != expected_source.lower():
+                item.update(status='needs_authorization', reason='lock source does not match verified manifest source')
+                continue
+            unsafe = [issue for issue in info['issues'] if issue in ('locally_modified', 'stub', 'divergent', 'duplicate', 'missing', 'invalid frontmatter', 'invalid name', 'missing description', 'unreadable')]
+            if not info['resolved_path'] or name not in baselines or unsafe:
+                item.update(status='needs_authorization', reason=', '.join(unsafe) or 'validated baseline missing')
+                continue
+            available = status.get(name, 'unknown')
+            if available != 'update_available':
+                item.update(status='skipped', reason=available)
+                continue
+            command = ['npx', 'skills@latest', 'update', name, '-g', '-y']
+            item['command'] = command
+            if dry_run:
+                item['status'] = 'planned'
+                continue
+            target = Path(info['resolved_path'])
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+            backup = state_dir / 'backups' / name / stamp
+            backup.mkdir(parents=True)
+            shutil.copytree(target, backup / 'skill', symlinks=True)
+            (backup / 'metadata.json').write_text(json.dumps({'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock[name].get('skillFolderHash'), 'timestamp': stamp}, indent=2) + '\n', encoding='utf-8')
+            expected = [p.relative_to(target) for p in target.rglob('*') if p.is_file() and not p.is_symlink()]
+            original_lock_path = home / '.agents/.skill-lock.json'
+            original_lock = original_lock_path.read_bytes()
+            try:
+                code = run_command(command)
+                valid = code == 0 and not frontmatter(target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+            except (OSError, ValueError):
+                valid = False
+            if not valid:
+                shutil.rmtree(target)
+                shutil.copytree(backup / 'skill', target, symlinks=True)
+                original_lock_path.write_bytes(original_lock)
+                item.update(status='failed', reason='update or validation failed; backup restored', backup=str(backup))
+                failed = True
+            else:
+                baselines[name] = content_hash(target)
+                state['baselines'] = baselines
+                state.pop('last_check', None)
+                write_state(state_dir, state)
+                item.update(status='updated', backup=str(backup))
+                updated = True
+            log = state_dir / 'logs' / 'maintenance.log'
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': item['status']}) + '\n')
+        message = 'Update completed.'
+        if checked['offline']:
+            message += ' Offline: upstream updates could not be fully checked; unknown updates were skipped.'
+        refresh = 'not needed'
+        if updated:
+            refresh = 'unavailable'
+            if shutil.which('gentle-ai'):
+                try:
+                    refresh = 'ok' if run_command(['gentle-ai', 'skill-registry', 'refresh']) == 0 else 'failed'
+                except OSError:
+                    refresh = 'failed'
+            message += ' Pi/Gentle Shell sessions need /reload or restart and /skill-registry:refresh.'
+        return (1 if failed else 0), {'deps': results, 'offline': checked['offline'], 'message': message, 'registry_refresh': refresh}
+    finally:
+        if lock_path is not None:
+            lock_path.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -381,6 +520,16 @@ def main(argv=None):
             for dep in data['deps']:
                 print(f"{dep['name']:<28} {dep['update_status']}" + (f" - {dep['message']}" if 'message' in dep else ''))
         return 0
+    if args.command == 'update':
+        code, data = update_dependencies(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None))
+        if getattr(args, 'json', False):
+            print(json.dumps(data, indent=2))
+        else:
+            print(data['message'])
+            for dep in data['deps']:
+                detail = ' '.join(dep['command']) if dep.get('status') == 'planned' else dep.get('reason', '')
+                print(f"{dep['name']:<28} {dep['status']}: {detail}")
+        return code
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
     data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False))
