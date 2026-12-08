@@ -69,6 +69,16 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.run_cli('install', '--force')[0], 0)
         self.assertEqual(link.resolve(), SCRIPT.parent.parent)
 
+    def test_junction_rejects_shell_metacharacters(self):
+        path = self.home / 'link&other'
+        target = self.home / 'target'
+        with mock.patch('rtb_ui.install.os.symlink', side_effect=OSError), \
+             mock.patch('rtb_ui.install.os.name', 'nt'), \
+             mock.patch('rtb_ui.install.subprocess.run') as run:
+            with self.assertRaises(OSError):
+                module.create_discovery_link(path, target)
+            run.assert_not_called()
+
     def test_dry_run(self):
         code, result = self.run_cli('install', '--dry-run')
         self.assertEqual(code, 0)

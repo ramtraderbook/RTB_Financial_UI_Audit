@@ -19,7 +19,12 @@ def create_discovery_link(path, target):
     except OSError:
         if os.name != 'nt':
             raise
-        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        # cmd expands metacharacters even when subprocess is invoked without a shell.
+        # Refuse paths that cannot be passed safely to the junction fallback.
+        if any(c in str(value) for value in (path, target) for c in '&|<>^%!"\r\n()'):
+            raise OSError('junction path contains unsupported command metacharacters')
+        command = f'mklink /J "{path}" "{target}"'
+        result = subprocess.run(['cmd', '/d', '/v:off', '/c', command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if result.returncode:
             raise OSError('junction creation failed')
 
