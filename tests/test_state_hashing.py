@@ -1,0 +1,89 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'rtb-financial-ui-audit' / 'scripts'))
+from rtb_ui import hashing, state
+
+
+class StateHashingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_state_redacts_before_serializing(self):
+        state.write_state(self.root, {'url': 'https://x/?token=short"secret&ok=yes', 'other': {'value': 'preserved'}})
+        text = (self.root / 'state.json').read_text(encoding='utf-8')
+        result = json.loads(text)
+        self.assertEqual(result['url'], 'https://x/?token=[REDACTED]&ok=yes')
+        self.assertEqual(result['other'], {'value': 'preserved'})
+        self.assertNotIn('secret', text)
+
+    def test_credential_keys_mask_all_value_types(self):
+        values = {'password': 'x', 'TOKEN': 1, 'secret': {'nested': 'x'}, 'auth': False,
+                  'access_token': 'a', 'api_key': 'b', 'key': ['c'], 'commit': 'abc'}
+        result = hashing.redact_lock_entry(values)
+        for key in values.keys() - {'commit'}:
+            self.assertEqual(result[key], '[REDACTED]', key)
+        self.assertEqual(result['commit'], 'abc')
+
+    def test_failed_replace_preserves_previous_state(self):
+        state.write_state(self.root, {'old': 'value'})
+        previous = (self.root / 'state.json').read_bytes()
+        with mock.patch.object(state.os, 'replace', side_effect=OSError('write failed')):
+            with self.assertRaisesRegex(OSError, 'write failed'):
+                state.write_state(self.root, {'new': 'value'})
+        self.assertEqual((self.root / 'state.json').read_bytes(), previous)
+
+    def test_old_incomplete_locks_reclaimed_and_guard_stable(self):
+        lock = self.root / 'lock'
+        guard = self.root / 'lock.reclaim'
+        for content in ('', 'not json', '{}'):
+            with self.subTest(content=content):
+                lock.write_text(content, encoding='utf-8')
+                os.utime(lock, (1, 1))
+                self.assertEqual(state.maintenance_lock(self.root), lock)
+                self.assertEqual(json.loads(lock.read_text(encoding='utf-8'))['pid'], os.getpid())
+                self.assertTrue(guard.exists())
+                inode = guard.stat().st_ino
+                lock.unlink()
+                lock.write_text('', encoding='utf-8')
+                os.utime(lock, (1, 1))
+                self.assertEqual(state.maintenance_lock(self.root), lock)
+                self.assertEqual(guard.stat().st_ino, inode)
+                lock.unlink()
+
+    def test_fresh_incomplete_lock_not_reclaimed(self):
+        lock = self.root / 'lock'
+        lock.write_text('', encoding='utf-8')
+        self.assertIsNone(state.maintenance_lock(self.root))
+        self.assertEqual(lock.read_text(encoding='utf-8'), '')
+
+    def test_hash_missing_root_raises(self):
+        with self.assertRaises(OSError):
+            hashing.content_hash(self.root / 'missing')
+
+    def test_hash_scan_error_propagates(self):
+        def failing_walk(path, followlinks, onerror=None):
+            if onerror:
+                onerror(PermissionError('scan failed'))
+            return iter(())
+        with mock.patch.object(hashing.os, 'walk', side_effect=failing_walk):
+            with self.assertRaisesRegex(PermissionError, 'scan failed'):
+                hashing.content_hash(self.root)
+
+    def test_hash_is_deterministic_for_existing_files(self):
+        (self.root / 'file.txt').write_text('content', encoding='utf-8')
+        self.assertEqual(hashing.content_hash(self.root), hashing.content_hash(self.root))
+        empty = self.root / 'empty'
+        empty.mkdir()
+        self.assertNotEqual(hashing.content_hash(self.root), hashing.content_hash(empty))
+
+
+if __name__ == '__main__':
+    unittest.main()

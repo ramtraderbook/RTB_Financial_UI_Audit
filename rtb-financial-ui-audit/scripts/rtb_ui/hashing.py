@@ -18,7 +18,11 @@ def excluded_entry(path):
 def content_hash(path):
     """Hash framed paths and bytes; exclude .git, credential-like files and symlinked files."""
     digest = hashlib.sha256()
-    for root, dirs, files in os.walk(path, followlinks=False):
+
+    def raise_scan_error(error):
+        raise error
+
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=raise_scan_error):
         dirs[:] = sorted(d for d in dirs if not excluded_entry(Path(root) / d))
         for name in sorted(files):
             file = Path(root) / name
@@ -32,6 +36,8 @@ def content_hash(path):
 
 
 def redact_lock_entry(value, key=''):
+    if isinstance(key, str) and key.lower() in {'password', 'token', 'secret', 'auth', 'access_token', 'api_key', 'key'}:
+        return '[REDACTED]'
     if isinstance(value, dict):
         return {k: redact_lock_entry(v, k) for k, v in value.items()}
     if isinstance(value, list):

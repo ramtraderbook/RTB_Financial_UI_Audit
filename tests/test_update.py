@@ -2,6 +2,16 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_offline_cached_update_does_not_run_manager(self):
+        checked = {'deps': [{'name': 'design-review', 'update_status': 'update_available'}], 'offline': True}
+        before = (self.skill / 'SKILL.md').read_bytes()
+        with mock.patch.object(module, 'check_updates', return_value=checked), mock.patch.object(module, 'run_command', return_value=0) as run:
+            code, result = self.run_update('--offline')
+        item = next(d for d in result['deps'] if d['name'] == 'design-review')
+        self.assertEqual((code, item['status'], item['reason']), (0, 'skipped', 'offline'))
+        self.assertEqual((self.skill / 'SKILL.md').read_bytes(), before)
+        run.assert_not_called()
+
     def test_diverged_legacy_baseline_is_reconciled_without_masking_modifications(self):
         state_path = self.home / 'state/state.json'
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -105,11 +115,18 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
         guard.write_text('{}', encoding='utf-8')
         os.utime(lock, (time.time() - 7300, time.time() - 7300))
         os.utime(guard, (time.time() - 7300, time.time() - 7300))
-        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command'), mock.patch.object(module, 'process_alive', return_value=False):
-            code, _ = self.run_update()
-        self.assertEqual(code, 0)
-        self.assertFalse(guard.exists())
-        self.assertFalse(lock.exists())
+        guard_identity = (guard.stat().st_dev, guard.stat().st_ino)
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command') as runner, mock.patch.object(module, 'process_alive', return_value=False):
+            for attempt in range(2):
+                if attempt:
+                    lock.write_text(json.dumps({'pid': 99999999}), encoding='utf-8')
+                    os.utime(lock, (time.time() - 7300, time.time() - 7300))
+                code, _ = self.run_update()
+                self.assertEqual(code, 0)
+                self.assertFalse(lock.exists())
+                self.assertTrue(guard.exists())
+                self.assertEqual((guard.stat().st_dev, guard.stat().st_ino), guard_identity)
+            runner.assert_not_called()
 
     def test_stale_lock_is_reclaimed(self):
         import time

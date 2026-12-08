@@ -2,8 +2,10 @@
 import datetime
 import json
 import os
+import re
+import tempfile
 
-from .hashing import QUERY_SECRET_PATTERN
+STATE_QUERY_SECRET_PATTERN = re.compile(r'(?i)([?&](?:auth|token|access_token|key|sig|password)=)[^&#\s]*')
 
 
 def read_json(path, default):
@@ -16,7 +18,25 @@ def read_json(path, default):
 
 def write_state(state_dir, state):
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / 'state.json').write_text(QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', json.dumps(state, indent=2, sort_keys=True)) + '\n', encoding='utf-8')
+    def redact(value):
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [redact(item) for item in value]
+        if isinstance(value, str):
+            return STATE_QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', value)
+        return value
+
+    payload = json.dumps(redact(state), indent=2, sort_keys=True) + '\n'
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=state_dir, delete=False) as stream:
+            temp_path = stream.name
+            stream.write(payload)
+        os.replace(temp_path, state_dir / 'state.json')
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def record_baseline(state, name, digest):
@@ -26,7 +46,7 @@ def record_baseline(state, name, digest):
 
 def process_alive(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return True
+        return False
     if os.name == 'nt':
         import ctypes
         from ctypes import wintypes
@@ -77,7 +97,6 @@ def maintenance_lock(state_dir, alive=None):
         return create()
     guard = state_dir / 'lock.reclaim'
     fd = os.open(guard, os.O_CREAT | os.O_RDWR, 0o600)
-    locked = False
     try:
         try:
             if os.name == 'nt':
@@ -86,30 +105,21 @@ def maintenance_lock(state_dir, alive=None):
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
         except OSError:
             return None
         try:
-            try:
-                if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
-                    return None
-                owner = read_json(path, {})
-                if not isinstance(owner, dict) or alive(owner.get('pid')):
-                    return None
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            return create()
-        finally:
-            if os.name != 'nt':
-                guard.unlink(missing_ok=True)
+            if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
+                return None
+            owner = read_json(path, {})
+            pid = owner.get('pid') if isinstance(owner, dict) else None
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and alive(pid):
+                return None
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return create()
     finally:
         os.close(fd)
-        if locked and os.name == 'nt':
-            try:
-                guard.unlink(missing_ok=True)
-            except PermissionError:
-                pass
 
 
 def append_log(state_dir, name, status, stamp):
