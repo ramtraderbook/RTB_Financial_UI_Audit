@@ -531,7 +531,9 @@ def backup_skill(state_dir, name, target, info, lock_entry):
     lock_path = user_home() / '.agents/.skill-lock.json'
     if lock_path.is_file():
         (backup / 'manager-lock.json').write_bytes(lock_path.read_bytes())
-    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies}
+    links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
+             if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
+    metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
     (backup / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     return backup, stamp
 
@@ -580,6 +582,10 @@ def restore_backup(backup, target):
     restore_skill(backup / 'skill', target)
     for index, path in enumerate(metadata.get('copies', [])):
         restore_skill(backup / 'copies' / str(index), Path(path))
+    for link in metadata.get('links', []):
+        path = Path(link['path'])
+        if not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path):
+            create_discovery_link(path, Path(link['target']))
     saved_lock = backup / 'manager-lock.json'
     if saved_lock.is_file():
         lock_path = user_home() / '.agents/.skill-lock.json'
@@ -594,10 +600,25 @@ def append_log(state_dir, name, status, stamp):
         stream.write(json.dumps({'timestamp': stamp, 'name': name, 'status': status}) + '\n')
 
 
+def create_discovery_link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, path, target_is_directory=True)
+    except OSError:
+        if os.name != 'nt':
+            raise
+        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if result.returncode:
+            raise OSError('junction creation failed')
+
+
 def divergent_copies(info, target):
     """Re-hash each previously discovered independent agent copy after an update."""
     digest = content_hash(target)
     problems = []
+    for loc in info.get('locations', []):
+        if loc.get('link_target') and not (Path(loc['path']).is_dir() and same_real_path(loc['path'], loc['link_target'])):
+            problems.append(f"missing or changed discovery link at {loc['path']}")
     for copy in info['agent_copies']:
         try:
             path = Path(copy['path'])
@@ -922,15 +943,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     else:
                         path.unlink()
                 if status == 'linked':
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        os.symlink(canonical, path, target_is_directory=True)
-                    except OSError:
-                        if os.name != 'nt':
-                            raise
-                        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(canonical)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                        if result.returncode:
-                            raise OSError('junction creation failed')
+                    create_discovery_link(path, canonical)
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():

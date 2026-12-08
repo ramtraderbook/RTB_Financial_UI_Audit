@@ -183,6 +183,36 @@ class StatusTests(unittest.TestCase):
             self.assertIn('claude-code', item['reason'])
             self.assertTrue(copy.is_dir())
 
+    def test_update_restores_missing_discovery_link(self):
+        spec = importlib.util.spec_from_file_location('link_update_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        canonical = self.skill('visualization')
+        link = self.home / '.claude/skills/visualization'
+        self.link_dir(link, canonical)
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.write_text(json.dumps({'skills': {'visualization': {'source': 'atlassian-labs/data-visualization-skill', 'skillFolderHash': 'old', 'skillPath': 'skills/v/SKILL.md'}}}), encoding='utf-8')
+        before = lock.read_bytes()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            module.collect(no_probes=True)
+            def run(command):
+                if getattr(os.path, 'isjunction', lambda _: False)(link):
+                    os.rmdir(link)
+                else:
+                    link.unlink()
+                return 0
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(module, 'fetch_tree', return_value={'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(['update', '--json'])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue(), '')
+        item = next(d for d in json.loads(out.getvalue())['deps'] if d['name'] == 'visualization')
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(link.resolve(), canonical.resolve())
+        self.assertEqual(lock.read_bytes(), before)
+        metadata = json.loads((Path(item['backup']) / 'metadata.json').read_text(encoding='utf-8'))
+        self.assertTrue(any(x['path'] == str(link) for x in metadata['links']))
+
     def test_hash_scope_is_reported(self):
         self.skill('visualization')
         dep = next(d for d in self.data('status', '--dry-run')['deps'] if d['name'] == 'visualization')
