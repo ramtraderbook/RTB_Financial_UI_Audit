@@ -47,6 +47,25 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)
 
+    def test_lock_source_credentials_are_redacted_in_status_and_doctor(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({'skills': {'visualization': {
+            'source': 'https://alice:pass123@example.com/repo?token=secret123&view=public',
+            'sourceUrl': 'https://bob:pass456@example.com/repo?password=secret456&view=public',
+        }}}), encoding='utf-8')
+        for command in ('status', 'doctor'):
+            result = self.run_cli(command, '--dry-run')
+            self.assertEqual(result.returncode, 0 if command == 'status' else 1)
+            self.assertEqual(result.stderr, '')
+            for secret in ('alice', 'pass123', 'secret123', 'bob', 'pass456', 'secret456'):
+                self.assertNotIn(secret, result.stdout)
+            dep = next(d for d in json.loads(result.stdout)['deps'] if d['name'] == 'visualization')
+            self.assertIn('[REDACTED]', dep['source'])
+            self.assertIn('[REDACTED]', dep['sourceUrl'])
+            self.assertIn('view=public', dep['source'])
+            self.assertIn('view=public', dep['sourceUrl'])
+
     def test_upstream_directory_aliases_are_discovered(self):
         for alias in ('minimalist-skill', 'taste-skill'):
             self.skill(alias)

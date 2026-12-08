@@ -3,8 +3,9 @@ import glob
 import os
 from pathlib import Path
 import shutil
+import re
 
-from .hashing import content_hash
+from .hashing import content_hash, QUERY_SECRET_PATTERN
 from .paths import AGENT_CLI, expand_path
 from .state import read_json
 
@@ -106,11 +107,16 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
         issues.append('locally_modified')
     entry = lock.get(name, {})
     selected_issues = selected['issues'] if selected else ['missing']
+    def safe_source(value):
+        if not isinstance(value, str):
+            return value
+        value = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', value, flags=re.I)
+        return QUERY_SECRET_PATTERN.sub(r'\1[REDACTED]', value)
     result = {'name': name, 'required': dep['required'], 'status': selected_issues[0] if selected_issues else 'ok',
               'versions_found': len(package) if dep['install_method'] == 'gentle-pi-package' else None,
               'resolved_path': selected['resolved_path'] if selected else None,
               'link_target': selected['link_target'] if selected else None,
-              'source': entry.get('source', 'untracked'), 'sourceUrl': entry.get('sourceUrl'),
+              'source': safe_source(entry.get('source', 'untracked')), 'sourceUrl': safe_source(entry.get('sourceUrl')),
               'commit': entry.get('commit'), 'skillFolderHash': entry.get('skillFolderHash'),
               'installedAt': entry.get('installedAt'), 'updatedAt': entry.get('updatedAt'),
               'hash': digest, 'hash_scope': 'Excludes .git, credential-like files and symlinked files',
