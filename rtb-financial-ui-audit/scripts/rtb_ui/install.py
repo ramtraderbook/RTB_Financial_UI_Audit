@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 from .paths import MANIFEST, expand_path, same_real_path, user_home
 from .state import read_json
@@ -92,8 +93,8 @@ def write_fd(fd, data):
     os.fsync(fd)
 
 
-def verified_shim_fd(path, info, read=False):
-    fd = os.open(path, (os.O_RDWR if read else os.O_WRONLY) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+def verified_shim_fd(path, info, read=False, readonly=False):
+    fd = os.open(path, (os.O_RDONLY if readonly else os.O_RDWR if read else os.O_WRONLY) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     current = os.fstat(fd)
     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
         os.close(fd)
@@ -106,6 +107,8 @@ def refresh_owned_shim(path, content, existing, info, home):
     marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
     fd = verified_shim_fd(path, info)
     temp_path = None
+    lock = marker.with_suffix('.lock')
+    locked = False
     try:
         temp_fd, temp_name = tempfile.mkstemp(dir=marker.parent, prefix='shim-recovery-')
         temp_path = Path(temp_name)
@@ -123,12 +126,14 @@ def refresh_owned_shim(path, content, existing, info, home):
         except OSError as exc:
             if exc.errno not in (errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EPERM) and getattr(exc, 'winerror', None) not in (1, 50):
                 raise
-            out_fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
-            with os.fdopen(out_fd, 'wb') as out:
-                out.write(temp_path.read_bytes())
-                out.flush()
-                os.fsync(out.fileno())
+            os.mkdir(lock)
+            locked = True
+            if marker.exists():
+                raise FileExistsError(f'journal already exists: {marker}')
+            os.replace(temp_path, marker)
     except BaseException:
+        if locked:
+            os.rmdir(lock)
         os.close(fd)
         raise
     finally:
@@ -152,6 +157,8 @@ def refresh_owned_shim(path, content, existing, info, home):
         marker.unlink()
     finally:
         os.close(fd)
+        if locked:
+            os.rmdir(lock)
     return backup
 
 
@@ -175,6 +182,10 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
     marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
     restored = None
     replaced = None
+    warnings = []
+    lock = marker.with_suffix('.lock')
+    if not uninstall and lock.exists() and not marker.exists():
+        return 1, {'actions': [{'path': str(lock), 'status': 'failed', 'reason': 'shim recovery in progress'}], 'warning': '', 'registry_refresh': 'not run', 'message': 'Shim recovery failed.'}
     if not uninstall and marker.exists():
         try:
             try:
@@ -182,13 +193,16 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 if not isinstance(journal, dict): raise ValueError('invalid journal')
             except (ValueError, UnicodeError):
                 safe = all((not p.exists() and not p.is_symlink()) or (p.is_file() and not p.is_symlink() and shim_owned(p.read_bytes(), canonical / 'scripts' / ('rtb-ui-update.cmd' if p.suffix == '.cmd' else 'rtb-ui-update.sh'))) for p in shims)
-                if not safe:
+                if not safe or not lock.is_dir() or time.time() - lock.stat().st_mtime < 600:
                     raise ValueError(f'unparseable shim recovery journal: {marker}')
                 if not dry_run:
                     marker.unlink()
+                    os.rmdir(lock)
                 journal = None
             if journal is None:
                 raise StopIteration
+            if lock.exists():
+                raise ValueError(f'shim recovery in progress: {lock}')
             path = Path(journal['shim'])
             backup = Path(journal['backup'])
             if path not in shims or backup.name != path.name or not backup.resolve().is_relative_to((marker.parent / 'backups/shims').resolve()):
@@ -198,17 +212,31 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 if not dry_run:
                     marker.unlink()
                 raise StopIteration
-            if ('st_dev' not in journal or 'st_ino' not in journal) and not path.is_symlink() and shim_owned(path.read_bytes(), target):
-                if not dry_run:
-                    marker.unlink()
-                raise StopIteration
             data = backup.read_bytes()
             if not shim_owned(data, target):
                 raise ValueError('invalid shim recovery backup')
             if 'st_dev' not in journal or 'st_ino' not in journal:
-                raise ValueError(f'shim recovery journal lacks identity: {marker}')
+                if not force:
+                    raise ValueError(f'pending legacy recovery; rerun install --force: {marker}')
+                if not dry_run:
+                    info = path.lstat()
+                    fd = verified_shim_fd(path, info, read=True)
+                    try:
+                        current = b''
+                        while chunk := os.read(fd, 65536):
+                            current += chunk
+                        saved = backup_shim(path, current, home)
+                        write_fd(fd, data)
+                    finally:
+                        os.close(fd)
+                    marker.unlink()
+                    actions.append({'path': str(path), 'status': 'restored', 'backup': str(saved)})
+                else:
+                    actions.append({'path': str(path), 'status': 'planned', 'reason': 'pending legacy recovery'})
+                restored = path
+                raise StopIteration
             info = path.lstat()
-            fd = verified_shim_fd(path, info, read=True)
+            fd = verified_shim_fd(path, info, readonly=True)
             try:
                 current_info = os.fstat(fd)
                 if (current_info.st_dev, current_info.st_ino) != (journal.get('st_dev'), journal.get('st_ino')):
@@ -234,7 +262,16 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     restored = path
                 else:
                     if not shim_owned(current, target):
-                        write_fd(fd, data)
+                        writable = verified_shim_fd(path, current_info, read=True)
+                        try:
+                            check = b''
+                            while chunk := os.read(writable, 65536):
+                                check += chunk
+                            if check != current:
+                                raise OSError('shim changed during recovery')
+                            write_fd(writable, data)
+                        finally:
+                            os.close(writable)
                         actions.append({'path': str(path), 'status': 'restored', 'backup': str(backup)})
                         restored = path
                     marker.unlink()
@@ -294,6 +331,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                         journal = json.loads(marker.read_text(encoding='utf-8'))
                         if isinstance(journal, dict) and isinstance(journal.get('shim'), str) and journal['shim'] == str(path):
                             marker.unlink()
+                    except OSError as exc:
+                        warnings.append(f'Could not clean shim recovery journal {marker}: {exc}')
                     except (ValueError, TypeError, UnicodeError):
                         pass
             elif status in ('created', 'updated'):
@@ -332,7 +371,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
         except OSError as exc:
             actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
     on_path = any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(bindir)) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
-    warning = '' if on_path or uninstall else f'{bindir} is not on PATH.'
+    warning = ' '.join(warnings + ([] if on_path or uninstall else [f'{bindir} is not on PATH.']))
     refresh = 'not run'
     if not uninstall and not dry_run and not failed and shutil.which('gentle-ai'):
         try:

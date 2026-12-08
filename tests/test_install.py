@@ -328,6 +328,87 @@ class InstallTests(unittest.TestCase):
                 self.assertFalse((self.home / 'bin/rtb-ui-update').exists())
                 marker.unlink()
 
+    def test_legacy_recovery_requires_force_and_backs_up(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        self.assertEqual(self.run_cli('install')[0], 0)
+        original = shim.read_bytes()
+        marker = self.home / 'state/shim-recovery.json'
+        backup = marker.parent / 'backups/shims/fixture/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}))
+        shim.write_bytes(b'partial')
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertIn('pending legacy recovery; rerun install --force', result['actions'][0]['reason'])
+        self.assertEqual(shim.read_bytes(), b'partial')
+        self.assertTrue(marker.exists())
+        code, result = self.run_cli('install', '--force')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertIn(b'partial', [p.read_bytes() for p in (marker.parent / 'backups/shims').glob('*/rtb-ui-update')])
+        self.assertFalse(marker.exists())
+
+    def test_live_lock_protects_unparseable_journal(self):
+        self.assertEqual(self.run_cli('install')[0], 0)
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('')
+        lock = marker.with_suffix('.lock')
+        lock.mkdir()
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertTrue(marker.exists())
+        self.assertTrue(lock.exists())
+        marker.unlink()
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1, result)
+        self.assertTrue(lock.exists())
+
+    def test_recovery_readonly_and_dry_run(self):
+        from rtb_ui import install
+        self.assertEqual(self.run_cli('install')[0], 0)
+        shim = self.home / 'bin/rtb-ui-update'
+        original = shim.read_bytes()
+        marker = self.home / 'state/shim-recovery.json'
+        backup = marker.parent / 'backups/shims/fixture/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        info = shim.stat()
+        journal = {'shim': str(shim), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino,
+                   'original_sha256': hashlib.sha256(original).hexdigest(), 'original_length': len(original),
+                   'new_sha256': hashlib.sha256(original).hexdigest(), 'new_length': len(original)}
+        marker.write_text(json.dumps(journal))
+        open_fn = os.open
+        def no_write(path, flags, *args, **kwargs):
+            if Path(path) == shim and flags & (os.O_WRONLY | os.O_RDWR):
+                raise PermissionError('read only')
+            return open_fn(path, flags, *args, **kwargs)
+        with mock.patch.object(install.os, 'open', side_effect=no_write):
+            code, result = self.run_cli('install', '--dry-run')
+            self.assertEqual(code, 0, result)
+            code, result = self.run_cli('install')
+            self.assertEqual(code, 0, result)
+        self.assertFalse(marker.exists())
+        self.assertEqual(shim.read_bytes(), original)
+
+    def test_uninstall_journal_io_failure_is_warning(self):
+        self.assertEqual(self.run_cli('install')[0], 0)
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('{}')
+        read_text = Path.read_text
+        def deny(path, *args, **kwargs):
+            if path == marker:
+                raise PermissionError('journal denied')
+            return read_text(path, *args, **kwargs)
+        with mock.patch.object(Path, 'read_text', deny):
+            code, result = self.run_cli('uninstall')
+        self.assertEqual(code, 0, result)
+        self.assertIn('journal denied', str(result))
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.home / 'bin/rtb-ui-update').exists())
+
     def test_journal_recovery_safety(self):
         shim = self.home / 'bin/rtb-ui-update'
         self.assertEqual(self.run_cli('install')[0], 0)
@@ -342,6 +423,9 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(shim.read_bytes(), b'foreign')
         self.assertTrue(marker.exists())
         shim.write_bytes(original)
+        lock = marker.with_suffix('.lock')
+        lock.mkdir()
+        os.utime(lock, (1, 1))
         self.assertEqual(self.run_cli('install')[0], 0)
         self.assertFalse(marker.exists())
         backup = marker.parent / 'backups/shims/fixture/rtb-ui-update'
