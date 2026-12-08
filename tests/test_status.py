@@ -156,6 +156,20 @@ class StatusTests(unittest.TestCase):
         self.assertFalse(dep['native_discovery']['claude-code'])
         self.assertFalse(any('visualization: missing claude-code discovery' in d for d in data['diagnostics']))
 
+    def test_doctor_reports_broken_discovery_link(self):
+        link = self.home / '.claude/skills/visualization'
+        self.link_dir(link, self.home / 'missing-target')
+        data = self.data('doctor', '--dry-run', code=1)
+        self.assertTrue(any(str(link) in issue and 'broken' in issue and 'claude-code' in issue for issue in data['diagnostics']))
+
+    def test_doctor_warns_when_playwright_is_fallback(self):
+        config = self.home / '.pi/agent/mcp.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({'mcpServers': {'playwright': {}}}), encoding='utf-8')
+        data = self.data('doctor', '--dry-run', code=1)
+        self.assertTrue(any('pi' in warning and 'fallback' in warning for warning in data['warnings']))
+        self.assertFalse(any('chrome-devtools-mcp: pi' in issue for issue in data['diagnostics']))
+
     def test_project_tools_and_playwright_mcp(self):
         default = self.data('status', '--dry-run')
         tools = {t['name']: t for t in default['tools']}

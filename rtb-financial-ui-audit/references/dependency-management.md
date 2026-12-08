@@ -1,6 +1,6 @@
 # Dependency preflight and maintenance
 
-Currently available: `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor> [--json] [--dry-run] [--project <dir>] [--no-probes]`. Without `--project`, project-level tools are not checked; with it, devDependencies and node_modules are inspected. Maintenance commands are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided. Local state is `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`. The following preflight describes the intended maintenance workflow, not yet available functionality.
+Currently available: `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check> [--json] [--dry-run] [--project <dir>] [--no-probes] [--offline] [--max-age <minutes>]`. Without `--project`, project-level tools are not checked; with it, devDependencies and node_modules are inspected. `check` compares Skills CLI lock hashes against GitHub trees, records results in local state unless dry-run, and can reuse a recent result with `--max-age`. Offline or failed requests are reported as unknown. Update and rollback are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided. Local state is `~/.rtb-financial-ui-audit/`, overridden by `RTB_UI_AUDIT_HOME`. The following preflight describes the intended maintenance workflow, not yet available functionality.
 
 ## Each new audit
 

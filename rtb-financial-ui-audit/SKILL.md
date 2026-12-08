@@ -65,7 +65,7 @@ Browser evidence: Chrome DevTools or Playwright; use axe-core when available. Re
 9. Verify relevant tests, before/after captures and data fidelity; never auto-update snapshots.
 10. Report actual results, scores where supported, remaining issues and limitations.
 
-For `status --json`, read each selected dependency's `deps[].resolved_path` SKILL.md; inspect status and issues first. Do not execute unreviewed sources. The currently implemented commands are `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor> [--json] [--dry-run] [--project <dir>] [--no-probes]`; doctor exits 1 on issues. Maintenance commands are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided.
+For `status --json`, read each selected dependency's `deps[].resolved_path` SKILL.md; inspect status and issues first. Do not execute unreviewed sources. The currently implemented commands are `python <skill-dir>/scripts/rtb_ui_update.py <status|doctor|check> [--json] [--dry-run] [--project <dir>] [--no-probes] [--offline] [--max-age <minutes>]`; doctor exits 1 on issues. `check` compares Skills CLI lock hashes with GitHub trees and can reuse a recent result with `--max-age`. Update and rollback are not yet implemented; Bash, PowerShell and cmd wrapper scripts are provided.
 
 ## Output Contract
 

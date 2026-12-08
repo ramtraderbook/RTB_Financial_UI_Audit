@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Read-only inventory for the RTB financial UI audit dependencies."""
+"""Inventory and maintenance for the RTB financial UI audit dependencies."""
 import argparse
 import datetime
 import glob
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 
 MANIFEST = Path(__file__).resolve().parent.parent / 'manifest' / 'dependencies.json'
 AGENT_CLI = {'codex': 'codex', 'claude-code': 'claude', 'pi': 'pi', 'gentle-shell': 'gentle-shell'}
@@ -94,6 +96,7 @@ def agent_visibility(name, aliases, manifest, home):
     result = {}
     for agent, roots in manifest['agent_discovery'].items():
         locations = []
+        broken_links = []
         for root in roots:
             expanded = expand_path(root, home)
             if expanded:
@@ -101,7 +104,9 @@ def agent_visibility(name, aliases, manifest, home):
                     p = Path(expanded) / candidate
                     if (p / 'SKILL.md').is_file():
                         locations.append(str(p))
-        result[agent] = {'visible': bool(locations), 'locations': locations, 'cli_available': bool(shutil.which(AGENT_CLI[agent]))}
+                    elif (p.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(p)) and not p.exists():
+                        broken_links.append(str(p))
+        result[agent] = {'visible': bool(locations), 'locations': locations, 'broken_links': broken_links, 'cli_available': bool(shutil.which(AGENT_CLI[agent]))}
     return result
 
 
@@ -238,6 +243,8 @@ def diagnostics(data):
         for issue in dep['issues']:
             result.append(f"{dep['name']}: {issue}; inspect the installed skill and resolve the issue")
         for agent, visibility in dep['agents'].items():
+            for path in visibility['broken_links']:
+                result.append(f"{dep['name']}: {agent} broken link at {path}")
             for path in visibility['locations']:
                 location = next((loc for loc in dep['locations'] if loc['path'] == path), None)
                 if location and location['issues']:
@@ -245,6 +252,8 @@ def diagnostics(data):
                 if location and location['hash'] and dep['hash'] and location['hash'] != dep['hash']:
                     result.append(f"{dep['name']}: {agent} sees divergent copy at {path}")
     for agent, visibility in data['self']['agents'].items():
+        for path in visibility['broken_links']:
+            result.append(f"self: {agent} broken link at {path}")
         if visibility['cli_available'] and not visibility['visible']:
             result.append(f"self: missing {agent} discovery link; install the skill")
     for tool in data['tools']:
@@ -259,6 +268,94 @@ def diagnostics(data):
     return result
 
 
+def fallback_warnings(data):
+    tools = {tool['name']: tool for tool in data['tools']}
+    chrome = tools.get('chrome-devtools-mcp', {}).get('agents', {})
+    playwright = tools.get('playwright', {}).get('agents', {})
+    project = tools.get('@playwright/test', {}).get('status') == 'configured'
+    return [f'chrome-devtools-mcp: {agent} MCP {status}; Playwright fallback available'
+            for agent, status in chrome.items()
+            if status == 'not_configured' and (playwright.get(agent) == 'configured' or project)]
+
+
+def fetch_tree(source):
+    """Fetch one GitHub tree; callers can replace this function for tests."""
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', source):
+        raise ValueError('invalid GitHub source')
+    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'rtb-financial-ui-audit'}
+    token = os.environ.get('GITHUB_TOKEN')
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    url = f'https://api.github.com/repos/{source}/git/trees/HEAD?recursive=1'
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as response:
+        result = json.load(response)
+    if not isinstance(result, dict) or result.get('truncated') or not isinstance(result.get('tree'), list):
+        raise ValueError('invalid or truncated tree')
+    return result
+
+
+def check_updates(dry_run=False, offline=False, max_age=None):
+    home = user_home()
+    state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
+    state_path = state_dir / 'state.json'
+    state = read_json(state_path, {})
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cached = state.get('last_check')
+    if max_age is not None and not offline and isinstance(cached, dict):
+        try:
+            age = (now - datetime.datetime.fromisoformat(cached['timestamp'])).total_seconds()
+            if 0 <= age <= max_age * 60:
+                return {**cached, 'reused': True}
+        except (KeyError, TypeError, ValueError):
+            pass
+    manifest = read_json(MANIFEST, {})
+    lock = read_lock(home)
+    inventory = collect(dry_run=True, no_probes=True)
+    installed = {dep['name']: dep for dep in inventory['deps']}
+    trees = {}
+    entries = []
+    unavailable = bool(offline)
+    for dep in manifest['dependencies']:
+        name = dep['name']
+        item = {'name': name, 'resolved_path': installed[name]['resolved_path']}
+        if dep['install_method'] != 'skills-cli':
+            path = item['resolved_path']
+            parts = Path(path).parts if path else ()
+            try:
+                index = parts.index('node_modules')
+                item['installed_version'] = parts[index - 2]
+            except (ValueError, IndexError):
+                item['installed_version'] = None
+            item.update(update_status='not_managed', message='Updates come from gentle-shell/gentle-pi, not managed here')
+        else:
+            entry = lock.get(name, {})
+            source, skill_path, old_hash = entry.get('source'), entry.get('skillPath'), entry.get('skillFolderHash')
+            item['update_status'] = 'unknown'
+            if not offline and source and skill_path and old_hash:
+                if source not in trees:
+                    try:
+                        trees[source] = fetch_tree(source)
+                    except (OSError, ValueError, TypeError):
+                        trees[source] = None
+                tree = trees[source]
+                if tree is None:
+                    unavailable = True
+                else:
+                    folder = str(PurePosixPath(skill_path).parent)
+                    match = next((node for node in tree.get('tree', []) if node.get('type') == 'tree' and node.get('path') == folder), None)
+                    if match and match.get('sha'):
+                        item['update_status'] = 'up_to_date' if match['sha'] == old_hash else 'update_available'
+        entries.append(item)
+    result = {'timestamp': now.isoformat(), 'deps': entries, 'offline': unavailable,
+              'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
+              'reused': False}
+    if not dry_run:
+        state['last_check'] = result
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return result
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
@@ -266,17 +363,30 @@ def main(argv=None):
     common.add_argument('--offline', action='store_true', default=argparse.SUPPRESS)
     common.add_argument('--project', default=argparse.SUPPRESS)
     common.add_argument('--no-probes', action='store_true', default=argparse.SUPPRESS)
+    common.add_argument('--max-age', type=float, default=argparse.SUPPRESS, metavar='MINUTES', help='reuse a recent check for up to MINUTES')
     common.add_argument('--policy', choices=['auto-safe', 'check-only'], default=argparse.SUPPRESS)
     parser = argparse.ArgumentParser(description=__doc__, parents=[common])
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('status', 'doctor', 'check', 'update', 'update-all', 'rollback'):
         sub.add_parser(name, parents=[common])
     args = parser.parse_args(argv)
+    if getattr(args, 'max_age', 0) < 0:
+        parser.error('--max-age must not be negative')
+    if args.command == 'check' or (args.command in ('update', 'update-all') and getattr(args, 'policy', 'auto-safe') == 'check-only'):
+        data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None))
+        if getattr(args, 'json', False):
+            print(json.dumps(data, indent=2))
+        else:
+            print(data['message'])
+            for dep in data['deps']:
+                print(f"{dep['name']:<28} {dep['update_status']}" + (f" - {dep['message']}" if 'message' in dep else ''))
+        return 0
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
     data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False))
     if args.command == 'doctor':
         data['diagnostics'] = diagnostics(data)
+        data['warnings'] = fallback_warnings(data)
     if getattr(args, 'json', False):
         print(json.dumps(data, indent=2))
     else:
@@ -290,6 +400,8 @@ def main(argv=None):
         if args.command == 'doctor':
             for issue in data['diagnostics']:
                 print(' - ' + issue)
+            for warning in data['warnings']:
+                print(' warning: ' + warning)
     return 1 if args.command == 'doctor' and data['diagnostics'] else 0
 
 
