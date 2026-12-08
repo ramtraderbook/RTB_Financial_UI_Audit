@@ -1,0 +1,226 @@
+from helpers import *
+
+
+class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_manager_warnings_fail_closed_and_redact(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original = lock.read_bytes()
+        for command in ('update', 'update-all'):
+            def run(args, **kwargs):
+                self.assertNotIn('--bypass-audit', args)
+                (self.skill / 'SKILL.md').write_text(self.original + 'updated', encoding='utf-8')
+                lock.write_text('{"skills": {}}', encoding='utf-8')
+                return subprocess.CompletedProcess(args, 0, 'WARNING token=short Bearer abc ghp_fake123', 'Flagged risk password=bad\n' + 'unsafe ' + ('word ' * 60))
+            output, error = io.StringIO(), io.StringIO()
+            with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module.shutil, 'which', side_effect=lambda n: 'fake-npx' if n == 'npx' else None), mock.patch.object(module.subprocess, 'run', side_effect=run), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                code = module.main([command, '--json'])
+            self.assertEqual(code, 1)
+            self.assertEqual(error.getvalue(), '')
+            data = json.loads(output.getvalue())
+            item = data if command == 'update-all' else next(d for d in data['deps'] if d['name'] == 'design-review')
+            self.assertEqual(item['status'], 'needs_authorization')
+            self.assertEqual(item.get('reason', item.get('message')), 'manager reported warnings')
+            self.assertEqual(set(item['warning_markers']), {'warning', 'flagged', 'risk', 'unsafe'})
+            self.assertTrue(all(len(line) <= 200 for line in item['warning_lines']))
+            self.assertNotIn('short', output.getvalue())
+            self.assertNotIn('ghp_fake123', output.getvalue())
+            self.assertNotIn('Bearer abc', output.getvalue())
+            self.assertNotIn('password=bad', output.getvalue())
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertEqual(lock.read_bytes(), original)
+
+    def test_backup_excludes_credentials_and_symlinks(self):
+        (self.skill / '.env').write_text('fixture', encoding='utf-8')
+        (self.skill / 'auth.json').write_text('fixture', encoding='utf-8')
+        (self.skill / '.git').mkdir()
+        (self.skill / '.git/config').write_text('fixture', encoding='utf-8')
+        nested = self.skill / 'nested'
+        nested.mkdir()
+        (nested / 'cert.pem').write_text('fixture', encoding='utf-8')
+        link = self.skill / 'link'
+        try:
+            link.symlink_to(self.skill / 'SKILL.md')
+        except OSError:
+            link = None
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        self.assertTrue((backup / 'skill/SKILL.md').is_file())
+        for name in ('.env', 'auth.json', '.git', 'nested/cert.pem', 'link'):
+            self.assertFalse((backup / 'skill' / name).exists())
+        self.assertEqual(module.content_hash(self.skill), module.content_hash(backup / 'skill'))
+
+    def test_update_success_backup_baseline_refresh_and_idempotence(self):
+        calls = []
+        def runner(command):
+            calls.append(command)
+            if command[0] == 'npx':
+                (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+                lock = self.home / '.agents/.skill-lock.json'
+                data = json.loads(lock.read_text(encoding='utf-8'))
+                data['skills']['design-review']['skillFolderHash'] = 'new'
+                lock.write_text(json.dumps(data), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner, create=True), mock.patch.object(module.shutil, 'which', side_effect=lambda name: 'gentle-ai' if name == 'gentle-ai' else None):
+            code, result = self.run_update()
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, [['npx', 'skills@latest', 'update', 'design-review', '-g', '-y'], ['gentle-ai', 'skill-registry', 'refresh']])
+            self.assertIn('/reload', result['message'])
+            backups = list((self.home / 'state/backups/design-review').iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / 'skill/SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertTrue((backups[0] / 'metadata.json').is_file())
+            self.assertEqual(json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))['baselines']['design-review'], module.content_hash(self.skill))
+            log = self.home / 'state/logs/maintenance.log'
+            records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([(r['name'], r['status']) for r in records], [('design-review', 'updated')])
+            code, _ = self.run_update()
+            self.assertEqual(code, 0)
+            self.assertEqual(len(list((self.home / 'state/backups/design-review').iterdir())), 1)
+            self.assertEqual(len(calls), 2)
+
+    def test_failed_update_preserves_excluded_files(self):
+        secret = self.skill / '.env'
+        secret.write_text('fixture', encoding='utf-8')
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            (self.skill / 'added.txt').write_text('new', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertFalse((self.skill / 'added.txt').exists())
+
+    def test_all_query_credentials_redacted_in_state_backup_and_log(self):
+        url = 'https://github.com/o/r.git?' + '&'.join(f'{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'))
+        state = self.home / 'state/state.json'
+        data = json.loads(state.read_text(encoding='utf-8'))
+        data['fixture_url'] = url
+        data['fixture_urls'] = [f'https://github.com/o/r.git?{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password')]
+        state.write_text(json.dumps(data), encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review'].update(sourceUrl=url, skillFolderHash=url, fixture_urls=[f'https://github.com/o/r.git?{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password')])
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.run_update()
+        self.assertEqual(code, 0)
+        self.assertEqual(next(d['status'] for d in result['deps'] if d['name'] == 'design-review'), 'updated')
+        backup = next((self.home / 'state/backups/design-review').iterdir())
+        paths = [state, backup / 'metadata.json', backup / 'lock-entry.json', self.home / 'state/logs/maintenance.log']
+        for path in paths:
+            text = path.read_text(encoding='utf-8')
+            for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'):
+                self.assertNotIn(f'secret-{key}', text, str(path))
+        for path in paths[:3]:
+            for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'):
+                self.assertIn(f'{key}=[REDACTED]', path.read_text(encoding='utf-8'))
+
+    def test_backup_redacts_url_query_credentials(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['sourceUrl'] = 'https://github.com/o/r.git?auth=fake-secret'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        for path in (self.home / 'state').rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'fake-secret', path.read_bytes(), str(path))
+
+    def test_manager_removal_restores_skill_and_lock(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review']['sourceUrl'] = 'https://user:token@github.com/nexu-io/open-design'
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        original = lock.read_bytes()
+        def runner(command):
+            shutil.rmtree(self.skill)
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(lock.read_bytes(), original)
+        backup = next((self.home / 'state/backups/design-review').iterdir())
+        for path in backup.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'user:token', path.read_bytes())
+                self.assertNotEqual(path.read_bytes(), original)
+        entry = json.loads((backup / 'lock-entry.json').read_text(encoding='utf-8'))
+        self.assertTrue(entry['sourceUrl'].startswith('https://[REDACTED]@github.'))
+
+    def test_replaced_discovery_link_is_quarantined_and_restored(self):
+        link = self.home / '.claude/skills/design-review'
+        link.parent.mkdir(parents=True)
+        try:
+            link.symlink_to(self.skill, target_is_directory=True)
+        except OSError:
+            self.skipTest('directory symlinks unavailable')
+        def runner(command):
+            link.unlink()
+            link.mkdir()
+            (link / 'preserve.txt').write_text('replacement', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), self.skill.resolve())
+        preserved = list((self.home / 'state/backups/replaced-links').rglob('preserve.txt'))
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_text(encoding='utf-8'), 'replacement')
+
+    def test_divergence_restores_canonical_and_manager_lock(self):
+        copy = self.home / '.claude/skills/design-review'
+        copy.mkdir(parents=True)
+        (copy / 'SKILL.md').write_text(self.original, encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+
+        original = lock.read_bytes()
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text(self.original + 'updated', encoding='utf-8')
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual((copy / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertEqual(lock.read_bytes(), original)
+
+    def test_failed_validation_restores(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        original_lock = lock.read_bytes()
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            lock.write_text('{"skills": {}}', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner, create=True):
+            code, data = self.run_update()
+            self.assertNotEqual(code, 0)
+            self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+            self.assertEqual(lock.read_bytes(), original_lock)
+            self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+
+    def test_missing_expected_file_triggers_restore(self):
+        extra = self.skill / 'reference.md'
+        extra.write_text('reference', encoding='utf-8')
+        module.collect(no_probes=True)
+        state_path = self.home / 'state/state.json'
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state['baselines']['design-review'] = module.content_hash(self.skill)
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        def runner(command):
+            extra.unlink()
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+            self.assertEqual(code, 1)
+            self.assertEqual(extra.read_text(encoding='utf-8'), 'reference')
+            self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+
