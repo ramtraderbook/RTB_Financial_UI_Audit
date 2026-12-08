@@ -65,7 +65,7 @@ After a PATH wrapper is installed, use `rtb-ui-update`; without one, replace it 
 | `rtb-ui-update doctor` | Diagnose issues; exits 1 when issues are found |
 | `rtb-ui-update check` | Compare recorded hashes with upstream; report unknown when offline or requests fail |
 | `rtb-ui-update update` | Update eligible managed dependencies with backups and validation |
-| `rtb-ui-update update-all` | Explicitly update global Skills CLI skills; not normal audit preflight |
+| `rtb-ui-update update-all` | Explicitly update global Skills CLI skills; skips a global update when the manager confirms all tracked sources are current |
 | `rtb-ui-update rollback [<dep>] [--to <timestamp>]` | List backups, or restore a dependency's selected or latest backup |
 
 The commands above accept `--json`, `--dry-run`, `--offline`, `--project <dir>`, `--no-probes`, `--max-age <minutes>` and `--policy auto-safe|check-only`. `--project` enables project-level tool checks; `check --save-cache` explicitly saves an online check, and `--max-age` reuses a recent saved check when the lock is unchanged. Plain `check` does not write files. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.

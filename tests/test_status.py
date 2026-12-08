@@ -190,7 +190,7 @@ class StatusTests(unittest.TestCase):
                 (canonical / 'SKILL.md').write_text((canonical / 'SKILL.md').read_text(encoding='utf-8') + 'updated\n', encoding='utf-8')
                 return 0
             output, error = io.StringIO(), io.StringIO()
-            with mock.patch.object(module, 'fetch_tree', return_value=tree), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            with mock.patch.object(module, 'manager_check', return_value=None), mock.patch.object(module, 'fetch_tree', return_value=tree), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
                 code = module.main(['update', '--json'])
             self.assertEqual(code, 1)
             self.assertEqual(error.getvalue(), '')
@@ -224,7 +224,7 @@ class StatusTests(unittest.TestCase):
                     link.unlink()
                 return 0
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(module, 'fetch_tree', return_value={'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with mock.patch.object(module, 'manager_check', return_value=None), mock.patch.object(module, 'fetch_tree', return_value={'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}), mock.patch.object(module, 'run_command', side_effect=run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = module.main(['update', '--json'])
         self.assertEqual(code, 1)
         self.assertEqual(err.getvalue(), '')

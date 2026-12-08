@@ -223,6 +223,19 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return code, json.loads(out.getvalue())
 
+    def test_update_uses_manager_when_github_unavailable(self):
+        output = 'Checking skills from source: nexu-io/open-design\n↑ design-review has an update\n'
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'manager_check', return_value=subprocess.CompletedProcess([], 1, output, '')) as manager, mock.patch.object(module, 'fetch_tree', side_effect=OSError('unavailable')), mock.patch.object(module, 'run_command', side_effect=runner) as run, mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.run_update()
+        self.assertEqual(code, 0)
+        self.assertEqual(next(d for d in result['deps'] if d['name'] == 'design-review')['status'], 'updated')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'Updated\n')
+        manager.assert_called_once()
+        run.assert_called_once_with(['npx', 'skills@latest', 'update', 'design-review', '-g', '-y'])
+
     def test_manager_warnings_fail_closed_and_redact(self):
         lock = self.home / '.agents/.skill-lock.json'
         original = lock.read_bytes()
@@ -623,6 +636,27 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(data['status'], 'updated')
             self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'Updated\n')
+
+    def test_update_all_second_run_is_noop_when_manager_reports_current(self):
+        sources = 'Checking skills from source: nexu-io/open-design\nChecking skills from source: owner/repo\n'
+        checks = [subprocess.CompletedProcess([], 1, sources + '↑ design-review has an update\n', ''),
+                  subprocess.CompletedProcess([], 0, sources, '')]
+        def execute():
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(['update-all', '--json'])
+            self.assertEqual(err.getvalue(), '')
+            return code, json.loads(out.getvalue())
+        with mock.patch.object(module, 'manager_check', side_effect=checks) as manager, mock.patch.object(module, 'run_command', return_value=0) as run, mock.patch.object(module.shutil, 'which', return_value=None):
+            code, first = execute()
+            self.assertEqual((code, first['status']), (0, 'updated'))
+            backups = sorted(str(p) for p in (self.home / 'state/backups').rglob('*'))
+            code, second = execute()
+            self.assertEqual(code, 0)
+            self.assertIn('nothing to update', second['message'].lower())
+            self.assertEqual(backups, sorted(str(p) for p in (self.home / 'state/backups').rglob('*')))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(manager.call_count, 2)
 
     def test_update_all_offline_does_not_run(self):
         output = io.StringIO()

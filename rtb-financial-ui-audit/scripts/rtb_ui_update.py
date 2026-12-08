@@ -683,7 +683,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
     if not dry_run and lock_path is None:
         return 3, {'message': 'Another maintenance operation holds the lock.', 'deps': []}
     try:
-        checked = check_updates(dry_run=dry_run, offline=offline, max_age=max_age, use_manager=False)
+        checked = check_updates(dry_run=dry_run, offline=offline, max_age=max_age)
         inventory = collect(dry_run=True, no_probes=True)
         manifest = read_json(MANIFEST, {})
         state = read_json(state_dir / 'state.json', {})
@@ -868,6 +868,11 @@ def update_all(dry_run=False, offline=False, force=False):
     try:
         manifest = read_json(MANIFEST, {})
         lock = read_lock(home)
+        manager_result = manager_check()
+        checked_sources, updates = (parse_manager_check(manager_result.stdout)
+                                    if manager_result is not None and manager_result.returncode in (0, 1)
+                                    else (set(), set()))
+        checked_sources = {source.lower() for source in checked_sources}
         state = read_json(state_dir / 'state.json', {})
         baselines = state.get('baselines', {})
         tracked_baselines = state.get('tracked_baselines', {})
@@ -899,6 +904,10 @@ def update_all(dry_run=False, offline=False, force=False):
         if unsafe:
             result.update(status='needs_authorization', message='Unsafe installed dependencies prevent the global update.', unsafe=unsafe)
             return 1, result
+        tracked = [(name, entry) for name, entry in lock.items() if entry.get('sourceType') in (None, 'github')]
+        if tracked and checked_sources and all(isinstance(entry.get('source'), str) and entry['source'].lower() in checked_sources for _, entry in tracked) and not any(name in updates for name, _ in tracked):
+            result.update(status='skipped', message='Nothing to update.', backups=[])
+            return 0, result
         if dry_run:
             result.update(status='planned', message='Global update planned.', skills=[{'name': dep['name'], 'status': 'planned' if dep['name'] in tracked_baselines else 'no_baseline (backup planned)'} for dep, _, _ in targets])
             return 0, result
