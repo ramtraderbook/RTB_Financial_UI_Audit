@@ -251,6 +251,11 @@ def write_state(state_dir, state):
     (state_dir / 'state.json').write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
 
+def record_baseline(state, name, digest):
+    state.setdefault('baselines', {})[name] = digest
+    state.setdefault('tracked_baselines', {})[name] = digest
+
+
 def collect(dry_run=False, project=None, no_probes=False):
     manifest = read_json(MANIFEST, {})
     home = user_home()
@@ -266,6 +271,11 @@ def collect(dry_run=False, project=None, no_probes=False):
             baselines[dep['name']] = dep['hash']; changed = True
     if not dry_run:
         tracked = state.setdefault('tracked_baselines', {})
+        for dep in deps:
+            name, digest = dep['name'], dep['hash']
+            if (name in lock and name in tracked and digest and baselines.get(name) == digest
+                    and tracked[name] != digest and all(loc['hash'] == digest for loc in dep['locations'])):
+                record_baseline(state, name, digest); changed = True
         for name in lock:
             if not isinstance(name, str) or not name or Path(name).name != name or name in ('.', '..') or name in tracked:
                 continue
@@ -701,7 +711,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
         inventory = collect(dry_run=True, no_probes=True)
         manifest = read_json(MANIFEST, {})
         state = read_json(state_dir / 'state.json', {})
-        baselines = state.get('baselines', {})
+        baselines = state.setdefault('baselines', {})
         lock = read_lock(home)
         status = {item['name']: item['update_status'] for item in checked['deps']}
         local = {item['name']: item for item in inventory['deps']}
@@ -791,8 +801,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                         item.update(warning_lines=warnings, warning_markers=warning_markers)
                     failed = True
                 else:
-                    baselines[name] = installed['hash']
-                    state['baselines'] = baselines
+                    record_baseline(state, name, installed['hash'])
                     state.pop('last_check', None)
                     write_state(state_dir, state)
                     item['status'] = 'installed'
@@ -844,8 +853,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                     item.update(warning_lines=warnings, warning_markers=warning_markers)
                 failed = True
             else:
-                baselines[name] = content_hash(target)
-                state['baselines'] = baselines
+                record_baseline(state, name, content_hash(target))
                 state.pop('last_check', None)
                 write_state(state_dir, state)
                 item.update(status='updated', backup=str(backup))
@@ -892,13 +900,14 @@ def update_all(dry_run=False, offline=False, force=False):
                                     else (set(), set()))
         checked_sources = {source.lower() for source in checked_sources}
         state = read_json(state_dir / 'state.json', {})
-        baselines = state.get('baselines', {})
-        tracked_baselines = state.get('tracked_baselines', {})
+        baselines = state.setdefault('baselines', {})
+        tracked_baselines = state.setdefault('tracked_baselines', {})
         not_covered = {dep['name'] for dep in manifest['dependencies'] if dep['install_method'] != 'skills-cli'}
         not_covered.update(name for name, entry in lock.items() if entry.get('sourceType') not in (None, 'github'))
         for root in (home / '.agents/skills', home / '.claude/skills'):
             if root.is_dir():
-                not_covered.update(p.name for p in root.iterdir() if p.is_dir() and p.name not in lock)
+                not_covered.update(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith('.')
+                                   and (p / 'SKILL.md').is_file() and p.name not in lock)
         targets = []
         unsafe = []
         roots = [Path(expand_path(root, home)) for roots in manifest['agent_discovery'].values()
@@ -913,6 +922,12 @@ def update_all(dry_run=False, offline=False, force=False):
             info['locations'] = locations
             selected = locations[0]
             info['resolved_path'], info['hash'] = selected['resolved_path'], selected['hash']
+            if (selected['hash'] and baselines.get(name) == selected['hash']
+                    and name in tracked_baselines and tracked_baselines[name] != selected['hash']
+                    and all(loc['hash'] == selected['hash'] for loc in locations)):
+                record_baseline(state, name, selected['hash'])
+                if not dry_run:
+                    write_state(state_dir, state)
             if not selected['hash'] or (name in tracked_baselines and any(loc['hash'] != tracked_baselines[name] for loc in locations) and not force):
                 unsafe.append(name)
             targets.append((dep, info, entry))
@@ -965,9 +980,7 @@ def update_all(dry_run=False, offline=False, force=False):
             return 1, result
         for dep, target, _, _, stamp, _ in backups:
             digest = content_hash(target)
-            tracked_baselines[dep['name']] = digest
-            if dep['name'] in baselines:
-                baselines[dep['name']] = digest
+            record_baseline(state, dep['name'], digest)
             append_log(state_dir, dep['name'], 'updated_all', stamp)
         for item in result['skills']:
             item['validation'] = 'ok'
@@ -1049,8 +1062,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         state = read_json(state_dir / 'state.json', {})
-        state.setdefault('baselines', {})[name] = content_hash(target)
-        state.setdefault('tracked_baselines', {})[name] = content_hash(target)
+        record_baseline(state, name, content_hash(target))
         state.pop('last_check', None)
         write_state(state_dir, state)
         lock_file = home / '.agents/.skill-lock.json'

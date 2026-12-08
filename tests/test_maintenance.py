@@ -223,6 +223,41 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return code, json.loads(out.getvalue())
 
+    def test_update_refreshes_both_baselines_before_global_dry_run(self):
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.run_update()
+            self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'design-review')), (0, 'updated'))
+            state = json.loads((self.home / 'state/state.json').read_text(encoding='utf-8'))
+            self.assertEqual(state['baselines']['design-review'], state['tracked_baselines']['design-review'])
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(['update-all', '--json', '--dry-run'])
+            self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (0, '', 'planned'))
+
+    def test_diverged_legacy_baseline_is_reconciled_without_masking_modifications(self):
+        state_path = self.home / 'state/state.json'
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state['tracked_baselines']['design-review'] = 'old-hash'
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        before = state_path.read_bytes()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update-all', '--json', '--dry-run'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (0, '', 'planned'))
+        self.assertEqual(state_path.read_bytes(), before)
+        module.collect(no_probes=True)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state['tracked_baselines']['design-review'], state['baselines']['design-review'])
+        (self.skill / 'SKILL.md').write_text(self.original + 'local', encoding='utf-8')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update-all', '--json', '--dry-run'])
+        self.assertEqual(code, 1)
+        self.assertIn('design-review', json.loads(out.getvalue())['unsafe'])
+
     def test_update_uses_manager_when_github_unavailable(self):
         output = 'Checking skills from source: nexu-io/open-design\n↑ design-review has an update\n'
         def runner(command):
@@ -670,7 +705,11 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((skill / 'SKILL.md').read_text(encoding='utf-8'), content)
 
     def test_update_all_backs_up_before_global_command_and_dry_run(self):
-        (self.home / '.agents/skills/manual-skill').mkdir()
+        manual = self.home / '.agents/skills/manual-skill'
+        manual.mkdir()
+        (manual / 'SKILL.md').write_text('fixture', encoding='utf-8')
+        (self.home / '.agents/skills/.hidden').mkdir()
+        (self.home / '.agents/skills/ordinary-directory').mkdir()
         lock = self.home / '.agents/.skill-lock.json'
         data = json.loads(lock.read_text(encoding='utf-8'))
         data['skills']['other-manager'] = {'sourceType': 'local'}
@@ -692,6 +731,8 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse((self.home / 'state/backups').exists())
             self.assertIn('gentle-ui-design', data['not_covered'])
             self.assertIn('manual-skill', data['not_covered'])
+            self.assertNotIn('.hidden', data['not_covered'])
+            self.assertNotIn('ordinary-directory', data['not_covered'])
             self.assertIn('other-manager', data['not_covered'])
             code, data = execute()
             self.assertEqual(code, 0)
