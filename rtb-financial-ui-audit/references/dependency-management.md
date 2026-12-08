@@ -19,11 +19,9 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 
 `--max-age` must be non-negative. `update-all --force` cannot be combined with `--policy check-only`. For install, `--force` replaces foreign discovery links and backs up then replaces foreign regular files at command-shim paths; discovery directories and real skill folders are never replaced.
 
-## Shim recovery
+## Shim installation
 
-When a bin directory prevents atomic replacement but an existing owned shim is writable, `install` can back it up under the state directory's `backups/shims/` and refresh it in place after verifying its identity, regular-file type and single-link count. This fallback does not apply to foreign shims. It writes and syncs `shim-recovery.json` in the state directory before writing the shim, and attempts to restore the original bytes if the write fails.
-
-An interrupted refresh leaves the journal for recovery. `status` reports it and `doctor` diagnoses it; run `install` with the original `--bin-dir` to validate the journal and backup and restore the shim if needed. `install --dry-run` reports the planned recovery without performing it. If validation or recovery fails, installation reports failure; retain the journal and backup for inspection.
+Shim writes use atomic replacement. If the bin directory is not writable, installation fails and leaves the existing launcher unchanged. Fix permissions or select a writable directory with `install --bin-dir <dir>`.
 
 ## Dependency recovery
 

@@ -23,8 +23,6 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
     deps = [resolve_dependency(dep, manifest, home, lock, baselines) for dep in manifest['dependencies']]
     changed = False
     inventory_issues = []
-    if (state_dir / 'shim-recovery.json').exists():
-        inventory_issues.append('shim recovery pending; run install to recover the launcher')
     for dep in deps:
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True

@@ -83,7 +83,7 @@ Use the same custom directories when uninstalling. Use `<command> --help` for co
 
 Run `rtb-ui-update rollback` to list backups, then `rtb-ui-update rollback <dep> [--to <timestamp>]` to restore one; the current skill is backed up first. Check the restored skill and links before resuming. Keep any manual backups under `~/.rtb-financial-ui-audit/backups/manual/`; inspect and restore them manually when applicable. If `RTB_UI_AUDIT_HOME` is set, use its corresponding `backups/manual/` directory instead.
 
-If `doctor` reports pending shim recovery, run `install` with the same `--bin-dir` used originally. See [dependency management](references/dependency-management.md#shim-recovery) for the journal and backup procedure.
+If the bin directory is not writable, installation leaves the existing launcher unchanged. Fix its permissions or use `install --bin-dir <writable-dir>`. 
 
 ### Refresh discovery
 
