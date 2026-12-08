@@ -265,6 +265,82 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), '{')
         self.assertFalse((self.home / 'bin/rtb-ui-update').exists())
 
+    def test_pending_journal_blocks_direct_destination_even_with_force_and_dry_run(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        shim.write_bytes(b'partial')
+        backup = self.home / 'state/backups/shims/old/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(b'original')
+        marker = self.home / 'state/shim-recovery.json'
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        for args in ((), ('--force',), ('--dry-run',), ('--force', '--dry-run')):
+            with self.subTest(args=args):
+                code, result = self.run_cli('install', *args)
+                self.assertEqual(code, 1)
+                self.assertIn(str(marker).lower(), str(result).lower().replace('\\\\', '\\'))
+                self.assertEqual(shim.read_bytes(), b'partial')
+                self.assertEqual(backup.read_bytes(), b'original')
+                self.assertEqual(marker.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions only')
+    def test_pending_journal_blocks_real_junction_alias(self):
+        import _winapi
+        bindir = self.home / 'bin'
+        bindir.mkdir()
+        shim = bindir / 'rtb-ui-update'
+        shim.write_bytes(b'partial')
+        alias = self.home / 'alias'
+        _winapi.CreateJunction(str(bindir), str(alias))
+        self.addCleanup(os.rmdir, alias)
+        backup = self.home / 'state/backups/shims/old/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(b'original')
+        marker = self.home / 'state/shim-recovery.json'
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(backup)}))
+        before = marker.read_bytes()
+        for args in ((), ('--force',), ('--dry-run',), ('--force', '--dry-run')):
+            with self.subTest(args=args):
+                code, result = self.run_cli('install', '--bin-dir', str(alias), *args)
+                self.assertEqual(code, 1)
+                self.assertTrue(any(a['path'] == str(alias / shim.name) and a['status'] == 'failed' for a in result['actions']))
+                self.assertEqual(shim.read_bytes(), b'partial')
+                self.assertEqual(backup.read_bytes(), b'original')
+                self.assertEqual(marker.read_bytes(), before)
+
+    def test_bad_journal_allows_missing_explicit_unrelated_launcher_only(self):
+        from rtb_ui import install
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir()
+        marker.write_bytes(b'{')
+        bindir = self.home / 'alternate'
+        bindir.mkdir()
+        existing = bindir / ('rtb-ui-update.cmd' if os.name == 'nt' else 'rtb-ui-update')
+        existing.write_bytes(b'potentially affected')
+        original_read = Path.read_text
+        for unreadable in (False, True):
+            def read_text(path, *args, **kwargs):
+                if unreadable and path == marker:
+                    raise PermissionError('denied')
+                return original_read(path, *args, **kwargs)
+            with self.subTest(unreadable=unreadable), mock.patch.object(Path, 'read_text', read_text):
+                code, result = self.run_cli('install', '--bin-dir', str(bindir), '--force')
+                self.assertEqual(code, 1)
+                self.assertIn('unparseable or unreadable', str(result).lower())
+                self.assertEqual(existing.read_bytes(), b'potentially affected')
+                self.assertEqual(marker.read_bytes(), b'{')
+                if os.name == 'nt':
+                    self.assertTrue((bindir / 'rtb-ui-update').is_file())
+        missing = self.home / 'other'
+        code, result = self.run_cli('install', '--bin-dir', str(missing))
+        self.assertEqual(code, 0)
+        self.assertIn('unparseable or unreadable', str(result).lower())
+        self.assertTrue((missing / 'rtb-ui-update').is_file())
+        if os.name == 'nt':
+            self.assertTrue((missing / 'rtb-ui-update.cmd').is_file())
+        self.assertEqual(marker.read_bytes(), b'{')
+
     def test_default_refresh_callable(self):
         from rtb_ui import install
         with mock.patch.object(install.shutil, 'which', return_value='gentle-ai'), mock.patch.object(install.subprocess, 'run') as run:

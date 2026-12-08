@@ -21,7 +21,7 @@ All commands accept `-h` / `--help`, `--json` and `--dry-run`. Additional suppor
 
 ## Shim installation
 
-Shim writes use atomic replacement. On permission failure, check the reported directory or destination permissions, or select a writable directory with `install --bin-dir <dir>`. For a pending legacy shim recovery journal, verify the reported backup, copy it over the reported shim, then delete the reported journal manually.
+Shim writes use atomic replacement. On permission failure, check the reported directory or destination permissions, or select a writable directory with `install --bin-dir <dir>`. For a pending legacy shim recovery journal, verify the reported backup, copy it over the reported shim, then delete the reported journal manually. The protected shim remains protected through aliases and with `--force`. An unreadable or malformed journal protects existing launchers but permits installing missing launchers in an explicitly selected unrelated `--bin-dir`; the diagnostic remains visible.
 
 ## Dependency recovery
 
