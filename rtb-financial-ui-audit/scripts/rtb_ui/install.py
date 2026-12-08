@@ -136,21 +136,29 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             except OSError as exc:
                 actions[-1].update(status='failed', reason=str(exc)); failed = True
     for path, content in shims.items():
-        link = path.is_symlink() or is_junction(path)
-        exists = link or path.exists()
         if pending_message:
-            if pending_path is None:
-                protected = uninstall or not bin_dir or same_real_path(bindir, home / 'bin') or exists
-            else:
-                protected = same_real_path(pending_path, path)
-                if not protected and path.exists() and pending_path.exists():
-                    try:
-                        protected = os.path.samefile(pending_path, path)
-                    except OSError:
-                        protected = True
+            try:
+                protected = pending_path is None and (uninstall or not bin_dir or same_real_path(bindir, home / 'bin'))
+                present = []
+                if not protected:
+                    for probe in (path, pending_path):
+                        try:
+                            if probe is not None: probe.lstat()
+                            present.append(probe is not None)
+                        except FileNotFoundError:
+                            present.append(False)
+                    protected = present[0] if pending_path is None else same_real_path(pending_path, path) or (all(present) and os.path.samefile(pending_path, path))
+            except OSError:
+                protected = True
             if protected:
                 actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message}); failed = True
                 continue
+        try:
+            link = path.is_symlink() or is_junction(path)
+            exists = link or path.exists()
+        except OSError as exc:
+            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message or str(exc)}); failed = True
+            continue
         try:
             info = path.lstat() if exists and not link else None
             existing = path.read_bytes() if info is not None and stat.S_ISREG(info.st_mode) else None
@@ -192,7 +200,7 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                     if temp_path is not None and temp_path.exists():
                         temp_path.unlink()
         except OSError as exc:
-            actions.append({'path': str(path), 'status': 'failed', 'reason': str(exc)}); failed = True
+            actions.append({'path': str(path), 'status': 'failed', 'reason': pending_message or str(exc)}); failed = True
     on_path = any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(bindir)) for p in os.environ.get('PATH', '').split(os.pathsep) if p)
     warning = '' if on_path or uninstall else f'{bindir} is not on PATH.'
     refresh = 'not run'

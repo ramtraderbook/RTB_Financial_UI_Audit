@@ -341,6 +341,22 @@ class InstallTests(unittest.TestCase):
             self.assertTrue((missing / 'rtb-ui-update.cmd').is_file())
         self.assertEqual(marker.read_bytes(), b'{')
 
+    def test_journal_probe_permission_errors_fail_closed(self):
+        marker = self.home / 'state/shim-recovery.json'; marker.parent.mkdir()
+        protected, backup = self.home / 'protected/rtb-ui-update', self.home / 'backup'; backup.write_bytes(b'backup')
+        destination = self.home / 'alternate/rtb-ui-update'; destination.parent.mkdir(); destination.write_bytes(b'existing')
+        original = Path.lstat
+        for bad, journal in ((destination, b'{'), (protected, json.dumps({'shim': str(protected), 'backup': str(backup)}).encode())):
+            marker.write_bytes(journal)
+            def probe(path, *args, **kwargs):
+                if path == bad: raise PermissionError('denied')
+                return original(path, *args, **kwargs)
+            with self.subTest(path=bad), mock.patch.object(Path, 'lstat', probe):
+                code, result = self.run_cli('install', '--bin-dir', str(destination.parent), '--force')
+                self.assertEqual(code, 1)
+                self.assertTrue(any(a['path'] == str(destination) and 'journal' in a.get('reason', '').lower() for a in result['actions']))
+                self.assertEqual((destination.read_bytes(), backup.read_bytes(), marker.read_bytes()), (b'existing', b'backup', journal))
+
     def test_default_refresh_callable(self):
         from rtb_ui import install
         with mock.patch.object(install.shutil, 'which', return_value='gentle-ai'), mock.patch.object(install.subprocess, 'run') as run:
