@@ -126,7 +126,10 @@ def restore_skill(source, target, recovery=None, displaced=None):
 
 
 def undo_displacements(displaced):
-    for path, saved in reversed(displaced):
+    while displaced:
+        path, saved = displaced[-1]
+        if not os.path.lexists(saved):
+            raise FileNotFoundError(f'displaced copy missing: {saved}')
         if is_link(path):
             unlink_link(path)
         elif path.is_dir():
@@ -134,7 +137,7 @@ def undo_displacements(displaced):
         elif path.exists():
             path.unlink()
         shutil.move(str(saved), str(path))
-    displaced.clear()
+        displaced.pop()
 
 
 def restore_backup(backup, target, displaced=None):

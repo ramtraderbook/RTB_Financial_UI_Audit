@@ -34,6 +34,38 @@ class UpdateTests(UpdateFixture, unittest.TestCase):
             self.skipTest('symlinks unavailable')
         restore_skill(source, self.skill)
         self.assertFalse((self.skill / 'linked.txt').exists())
+    def test_partial_displacement_replay_preserves_restored_directory(self):
+        from rtb_ui.backup import undo_displacements
+        first, second = self.home / 'first', self.home / 'second'
+        saved_first, saved_second = self.home / 'saved-first', self.home / 'saved-second'
+        for path in (saved_first, saved_second):
+            path.mkdir()
+            (path / 'local.txt').write_text(path.name, encoding='utf-8')
+        journal = [(second, saved_second), (first, saved_first)]
+        move = shutil.move
+        def fail_second(src, dst):
+            if src == str(saved_second):
+                raise PermissionError('denied')
+            return move(src, dst)
+        with mock.patch('rtb_ui.backup.shutil.move', side_effect=fail_second):
+            with self.assertRaises(PermissionError):
+                undo_displacements(journal)
+            with self.assertRaises(PermissionError):
+                undo_displacements(journal)
+        self.assertEqual((first / 'local.txt').read_text(encoding='utf-8'), 'saved-first')
+        self.assertEqual(journal, [(second, saved_second)])
+        undo_displacements(journal)
+        self.assertEqual((second / 'local.txt').read_text(encoding='utf-8'), 'saved-second')
+        self.assertEqual(journal, [])
+
+    def test_missing_displacement_copy_does_not_remove_destination(self):
+        from rtb_ui.backup import undo_displacements
+        dest = self.home / 'destination'
+        dest.mkdir()
+        (dest / 'local.txt').write_text('local', encoding='utf-8')
+        with self.assertRaises(OSError):
+            undo_displacements([(dest, self.home / 'missing')])
+        self.assertEqual((dest / 'local.txt').read_text(encoding='utf-8'), 'local')
 
     def test_restore_never_follows_directory_or_file_symlinks(self):
         from rtb_ui.backup import restore_skill

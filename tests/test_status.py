@@ -247,6 +247,8 @@ class StatusTests(unittest.TestCase):
             config.write_text(json.dumps({'mcpServers': {'chrome-devtools': {}}}), encoding='utf-8')
         data = self.data('doctor', '--dry-run')
         self.assertEqual(data['diagnostics'], [])
+        self.assertNotIn('inventory_issues', data)
+        self.assertNotIn('inventory_issues', self.data('status', '--dry-run'))
 
     def test_identical_agent_copy_is_informational(self):
         for name in NAMES + ['rtb-financial-ui-audit']:

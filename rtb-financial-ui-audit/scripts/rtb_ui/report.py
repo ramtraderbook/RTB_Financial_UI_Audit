@@ -50,7 +50,7 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
     disabled = no_probes or 'RTB_UI_AUDIT_USER_HOME' in os.environ or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     project_root, package_paths = project_inventory(project)
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
-            'inventory_issues': inventory_issues,
+            **({'inventory_issues': inventory_issues} if inventory_issues else {}),
             'project_root': str(project_root) if project_root else None,
             'package_json_paths': [p.relative_to(project_root).as_posix() for p in package_paths],
             'tools': tool_status(manifest, home, disabled, project_root, package_paths),

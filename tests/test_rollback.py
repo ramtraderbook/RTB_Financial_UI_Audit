@@ -2,6 +2,30 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_failed_lock_repair_still_removes_created_primary(self):
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        shutil.rmtree(self.skill)
+        lock = self.home / '.agents/.skill-lock.json'
+        original_write = Path.write_text
+        def partial_write(path, *args, **kwargs):
+            if path == lock:
+                original_write(path, 'partial', encoding='utf-8')
+                raise PermissionError('write denied')
+            return original_write(path, *args, **kwargs)
+        original_bytes = Path.write_bytes
+        def deny_repair(path, data):
+            if path == lock:
+                raise PermissionError('repair denied')
+            return original_bytes(path, data)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(Path, 'write_text', partial_write), mock.patch.object(Path, 'write_bytes', deny_repair), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['message']),
+                         (1, '', 'Rollback and recovery failed; could not restore: ' + str(lock)))
+        self.assertEqual(lock.read_text(encoding='utf-8'), 'partial')
+        self.assertFalse(self.skill.exists())
+
     def test_persistence_failures_restore_skill_state_and_lock(self):
         from rtb_ui import backup as backup_module
         def runner(_):
