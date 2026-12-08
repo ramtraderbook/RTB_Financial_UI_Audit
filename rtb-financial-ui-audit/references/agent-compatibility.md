@@ -11,6 +11,10 @@ Use the repository skill directory as the canonical source and link it into disc
 
 In the diagnosed environment `~/.pi/agent/skills` and `~/.gentle-shell/agent/skills` did not exist. Do not assume `~/.codex/skills`, custom Pi directories or these absent paths are active; inspect current settings.
 
+## MCP discovery contract
+
+Claude Code user-scope discovery checks only server names in `~/.claude.json` `mcpServers`; project entries are not inspected, and values are not reported. If that file cannot be read or parsed, the fallback `claude mcp get NAME` can health-check the server: it has a 15-second timeout and retries once after a timeout or other lookup failure. Successful lookup means configured; recognizable missing-server messages mean not configured; persistent failures mean unknown. Pi uses `PI_CODING_AGENT_DIR/mcp.json` when set, otherwise `~/.pi/agent/mcp.json`; Gentle Shell retains its own configuration path.
+
 ## Installation
 
 Run `python rtb-financial-ui-audit/scripts/rtb_ui_update.py install` from the repository. It links the canonical skill into `~/.agents/skills` and `~/.claude/skills`, and installs command shims in `~/bin`. No additional Codex or Pi directory is linked by default, avoiding duplicate discovery. Use repeatable `--agent-dir PATH` for additional skills directories and `--bin-dir PATH` for shims; use the same overrides with `uninstall`. `--dry-run` previews actions, and `--json` emits structured results. `RTB_UI_AUDIT_USER_HOME` overrides the home root.

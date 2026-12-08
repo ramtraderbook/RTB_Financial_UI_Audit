@@ -19,7 +19,7 @@ class StatusTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         self.env = os.environ.copy()
-        self.env.update(RTB_UI_AUDIT_USER_HOME=str(self.home), RTB_UI_AUDIT_HOME=str(self.home / 'state'), RTB_UI_AUDIT_NO_PROBES='1', PI_CODING_AGENT_DIR=str(self.home / 'pi-agent'))
+        self.env.update(RTB_UI_AUDIT_USER_HOME=str(self.home), RTB_UI_AUDIT_HOME=str(self.home / 'state'), RTB_UI_AUDIT_NO_PROBES='1', PI_CODING_AGENT_DIR=str(self.home / '.pi/agent'))
 
     def skill(self, name, root='.agents/skills', desc='A useful skill'):
         path = self.home / root / name
@@ -79,6 +79,46 @@ class StatusTests(unittest.TestCase):
                     def runner(*args, **kwargs):
                         return subprocess.CompletedProcess(args[0], code, '', message)
                     self.assertEqual(module.probe_mcp('codex', 'demo', runner=runner), expected)
+
+    def test_claude_config_and_active_pi_directory(self):
+        spec = importlib.util.spec_from_file_location('mcp_config_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from rtb_ui.probes import tool_status
+        config = self.home / '.claude.json'
+        custom = self.home / 'custom-pi'
+        custom.mkdir()
+        (custom / 'mcp.json').write_text(json.dumps({'mcpServers': {'demo': {}}}), encoding='utf-8')
+        config.write_text(json.dumps({'mcpServers': {'demo': {'token': 'NEVER_PRINT'}}}), encoding='utf-8')
+        manifest = {'tools': [{'name': 'demo', 'required': True, 'server_name': 'demo'}]}
+        with mock.patch.dict(os.environ, {'PI_CODING_AGENT_DIR': str(custom)}, clear=True), mock.patch('rtb_ui.probes.probe_mcp', return_value='unknown') as probe:
+            agents = tool_status(manifest, self.home, False)[0]['agents']
+            self.assertEqual(agents['claude-code'], 'configured')
+            self.assertEqual(agents['pi'], 'configured')
+            self.assertNotIn('NEVER_PRINT', str(agents))
+            self.assertEqual(probe.call_count, 1)
+            config.write_text('{}', encoding='utf-8')
+            self.assertEqual(tool_status(manifest, self.home, False)[0]['agents']['claude-code'], 'not_configured')
+            config.write_text('{invalid', encoding='utf-8')
+            self.assertEqual(tool_status(manifest, self.home, False)[0]['agents']['claude-code'], 'unknown')
+
+    def test_claude_cli_missing_variants_and_retry(self):
+        spec = importlib.util.spec_from_file_location('mcp_retry_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch('rtb_ui.probes.shutil.which', return_value='fake-cli'):
+            for message in ('MCP server not found: demo', 'Error: No MCP server found with name: DEMO', 'Server demo not found.'):
+                with self.subTest(message=message):
+                    runner = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', message))
+                    self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'not_configured')
+                    self.assertEqual(runner.call_count, 1)
+            runner = mock.Mock(side_effect=[subprocess.TimeoutExpired('fake', 15), subprocess.CompletedProcess([], 0, '', '')])
+            self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'configured')
+            self.assertEqual(runner.call_count, 2)
+            self.assertEqual(runner.call_args.kwargs['timeout'], 15)
+            runner = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'temporary failure'))
+            self.assertEqual(module.probe_mcp('claude', 'demo', runner=runner), 'unknown')
+            self.assertEqual(runner.call_count, 2)
 
     def test_text_report_escapes_control_characters(self):
         spec = importlib.util.spec_from_file_location('terminal_report_test', SCRIPT)

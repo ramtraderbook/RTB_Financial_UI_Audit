@@ -1,5 +1,6 @@
 """MCP and project-level tool discovery."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,21 +9,41 @@ from .state import read_json
 
 
 def probe_mcp(cli, name, disabled=False, runner=subprocess.run):
+    """Query CLI MCP registration; Claude get can health-check and take 15s.
+
+    Success means configured. Known missing-server messages identify absence;
+    other failures (including timeouts) are retried once for Claude and remain
+    unknown if the retry fails. CLI output and configuration values are not reported.
+    """
     if disabled or 'RTB_UI_AUDIT_USER_HOME' in os.environ:
         return 'unknown (probes disabled)'
     executable = shutil.which(cli)
     if not executable:
         return 'unknown'
-    try:
-        result = runner([executable, 'mcp', 'get', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', timeout=3, check=False)
-        if result.returncode == 0:
-            return 'configured'
-        message = (result.stdout or '') + '\n' + (result.stderr or '')
-        if any(line.strip().casefold() == f'mcp server not found: {name}'.casefold() for line in message.splitlines()):
-            return 'not_configured'
-        return 'unknown'
-    except (OSError, subprocess.TimeoutExpired):
-        return 'unknown'
+    escaped = re.escape(name)
+    missing = re.compile(rf'(?:mcp\s+server\s+not\s+found\s*:\s*[\"\']?{escaped}|no\s+mcp\s+server\s+found\s+with\s+name\s*:\s*[\"\']?{escaped}|server\s+[\"\']?{escaped}[\"\']?\s+not\s+found)(?![\w-])', re.I)
+    for _ in range(2 if cli == 'claude' else 1):
+        try:
+            result = runner([executable, 'mcp', 'get', name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', timeout=15 if cli == 'claude' else 3, check=False)
+            if result.returncode == 0:
+                return 'configured'
+            message = (result.stdout or '') + '\n' + (result.stderr or '')
+            if (missing.search(message) if cli == 'claude' else any(line.strip().casefold() == f'mcp server not found: {name}'.casefold() for line in message.splitlines())):
+                return 'not_configured'
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return 'unknown'
+
+
+def claude_config_status(home, name):
+    """Inspect only user-scope server keys; None means the CLI must be used."""
+    obj = read_json(home / '.claude.json', None)
+    if not isinstance(obj, dict):
+        return None
+    servers = obj.get('mcpServers', {})
+    if not isinstance(servers, dict):
+        return None
+    return 'configured' if name in servers else 'not_configured'
 
 
 def mcp_json_status(path, name):
@@ -57,8 +78,10 @@ def tool_status(manifest, home, disabled, project_root=None, package_paths=()):
         item = {'name': tool['name'], 'required': tool['required']}
         if 'server_name' in tool:
             name = tool['server_name']
-            item['agents'] = {'codex': probe_mcp('codex', name, disabled), 'claude-code': probe_mcp('claude', name, disabled),
-                              'pi': mcp_json_status(home / '.pi/agent/mcp.json', name),
+            claude_status = claude_config_status(home, name)
+            pi_dir = Path(os.environ['PI_CODING_AGENT_DIR']).expanduser() if os.environ.get('PI_CODING_AGENT_DIR') else home / '.pi/agent'
+            item['agents'] = {'codex': probe_mcp('codex', name, disabled), 'claude-code': claude_status if claude_status is not None else probe_mcp('claude', name, disabled),
+                              'pi': mcp_json_status(pi_dir / 'mcp.json', name),
                               'gentle-shell': mcp_json_status(home / '.gentle-shell/agent/mcp.json', name)}
         else:
             if project_root is None:
