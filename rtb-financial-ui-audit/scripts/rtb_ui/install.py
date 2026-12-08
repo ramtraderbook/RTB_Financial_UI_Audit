@@ -1,5 +1,7 @@
 """Install and uninstall discovery links and command shims."""
 import datetime
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -90,8 +92,8 @@ def write_fd(fd, data):
     os.fsync(fd)
 
 
-def verified_shim_fd(path, info):
-    fd = os.open(path, os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+def verified_shim_fd(path, info, read=False):
+    fd = os.open(path, (os.O_RDWR if read else os.O_WRONLY) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     current = os.fstat(fd)
     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
         os.close(fd)
@@ -109,10 +111,23 @@ def refresh_owned_shim(path, content, existing, info, home):
         temp_path = Path(temp_name)
         with os.fdopen(temp_fd, 'w', encoding='utf-8') as journal:
             json.dump({'shim': str(path), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino,
-                       'st_size': info.st_size, 'st_mtime_ns': info.st_mtime_ns}, journal)
+                       'st_size': info.st_size, 'st_mtime_ns': info.st_mtime_ns,
+                       'original_sha256': hashlib.sha256(existing).hexdigest(), 'original_length': len(existing),
+                       'new_sha256': hashlib.sha256(content).hexdigest(), 'new_length': len(content)}, journal)
             journal.flush()
             os.fsync(journal.fileno())
-        os.replace(temp_path, marker)
+        try:
+            os.link(temp_path, marker)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EPERM) and getattr(exc, 'winerror', None) not in (1, 50):
+                raise
+            out_fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
+            with os.fdopen(out_fd, 'wb') as out:
+                out.write(temp_path.read_bytes())
+                out.flush()
+                os.fsync(out.fileno())
     except BaseException:
         os.close(fd)
         raise
@@ -190,31 +205,41 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
             data = backup.read_bytes()
             if not shim_owned(data, target):
                 raise ValueError('invalid shim recovery backup')
-            info = path.lstat()
-            current = path.read_bytes()
-            if not shim_owned(current, target) and ('st_dev' not in journal or 'st_ino' not in journal):
+            if 'st_dev' not in journal or 'st_ino' not in journal:
                 raise ValueError(f'shim recovery journal lacks identity: {marker}')
-            if 'st_dev' in journal and 'st_ino' in journal and (info.st_dev, info.st_ino) != (journal['st_dev'], journal['st_ino']):
-                if not force:
-                    raise ValueError(f'shim was replaced by someone else: {path}')
-                replaced = path
-                raise StopIteration
-            if dry_run:
-                actions.append({'path': str(path), 'status': 'planned', 'reason': 'pending shim recovery'})
-                restored = path
-            else:
-                if not shim_owned(current, target):
-                    fd = verified_shim_fd(path, info)
-                    try:
-                        current_info = os.fstat(fd)
-                        if (current_info.st_dev, current_info.st_ino) != (journal['st_dev'], journal['st_ino']):
-                            raise OSError('shim was replaced by someone else')
-                        write_fd(fd, data)
-                    finally:
-                        os.close(fd)
-                    actions.append({'path': str(path), 'status': 'restored', 'backup': str(backup)})
+            info = path.lstat()
+            fd = verified_shim_fd(path, info, read=True)
+            try:
+                current_info = os.fstat(fd)
+                if (current_info.st_dev, current_info.st_ino) != (journal.get('st_dev'), journal.get('st_ino')):
+                    if not force:
+                        raise ValueError(f'shim was replaced by someone else: {path}')
+                    replaced = path
+                    raise StopIteration
+                chunks = []
+                while chunk := os.read(fd, 65536):
+                    chunks.append(chunk)
+                current = b''.join(chunks)
+                new = shims[path]
+                proof = (journal.get('original_length') == len(data) and journal.get('original_sha256') == hashlib.sha256(data).hexdigest()
+                         and journal.get('new_length') == len(new) and journal.get('new_sha256') == hashlib.sha256(new).hexdigest())
+                possible = current == data or current == new or any(current == new[:k] + data[k:] for k in range(len(new) + 1))
+                if not proof or not possible:
+                    if not force:
+                        raise ValueError(f'shim was replaced by someone else: {path}')
+                    replaced = path
+                    raise StopIteration
+                if dry_run:
+                    actions.append({'path': str(path), 'status': 'planned', 'reason': 'pending shim recovery'})
                     restored = path
-                marker.unlink()
+                else:
+                    if not shim_owned(current, target):
+                        write_fd(fd, data)
+                        actions.append({'path': str(path), 'status': 'restored', 'backup': str(backup)})
+                        restored = path
+                    marker.unlink()
+            finally:
+                os.close(fd)
         except StopIteration:
             pass
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -266,7 +291,8 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 path.unlink()
                 if marker.exists():
                     try:
-                        if json.loads(marker.read_text(encoding='utf-8')).get('shim') == str(path):
+                        journal = json.loads(marker.read_text(encoding='utf-8'))
+                        if isinstance(journal, dict) and isinstance(journal.get('shim'), str) and journal['shim'] == str(path):
                             marker.unlink()
                     except (ValueError, TypeError, UnicodeError):
                         pass
