@@ -2,6 +2,33 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_persistence_failures_restore_skill_state_and_lock(self):
+        from rtb_ui import backup as backup_module
+        def runner(_):
+            (self.skill / 'SKILL.md').write_text(self.original + 'updated\n', encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        chosen = next((self.home / 'state/backups/design-review').iterdir()).name
+        state = self.home / 'state/state.json'
+        lock = self.home / '.agents/.skill-lock.json'
+        expected_state, expected_lock = state.read_bytes(), lock.read_bytes()
+        original_write = Path.write_text
+        for failed in ('lock', 'state'):
+            with self.subTest(failed=failed):
+                def write(path, *args, **kwargs):
+                    if failed == 'lock' and path == lock:
+                        raise PermissionError('lock denied')
+                    return original_write(path, *args, **kwargs)
+                state_writer = mock.patch.object(backup_module, 'write_state', side_effect=PermissionError('state denied')) if failed == 'state' else contextlib.nullcontext()
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(Path, 'write_text', write), state_writer, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = module.main(['rollback', '--json', 'design-review', '--to', chosen])
+                self.assertEqual((code, err.getvalue(), json.loads(out.getvalue())['status']), (1, '', 'failed'))
+                self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original + 'updated\n')
+                self.assertEqual(state.read_bytes(), expected_state)
+                self.assertEqual(lock.read_bytes(), expected_lock)
+
     def test_timestamp_without_dependency_is_rejected(self):
         from rtb_ui.backup import rollback_dependency
         code, result = rollback_dependency(timestamp='20260101T000000.000000Z')

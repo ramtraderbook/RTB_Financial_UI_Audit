@@ -216,6 +216,12 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
             backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         destinations = [target] + [Path(path) for path in copies] + [Path(link['path']) for link in links]
         created = [path for path in destinations if not os.path.lexists(path)]
+        lock_file = home / '.agents/.skill-lock.json'
+        state_file = state_dir / 'state.json'
+        try:
+            snapshots = {path: path.read_bytes() if path.exists() else None for path in (lock_file, state_file)}
+        except OSError:
+            return 1, {'message': 'Cannot snapshot persistence files.', 'status': 'failed'}
         try:
             restore_backup(chosen, target)
             if frontmatter(target, name, dep.get('aliases', [])):
@@ -223,8 +229,6 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
             state = read_json(state_dir / 'state.json', {})
             record_baseline(state, name, content_hash(target))
             state.pop('last_check', None)
-            write_state(state_dir, state)
-            lock_file = home / '.agents/.skill-lock.json'
             lock_data = read_json(lock_file, {})
             saved_entry = read_json(chosen / 'lock-entry.json', {})
             if not (chosen / 'lock-entry.json').exists():
@@ -236,8 +240,15 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
                         current_entry[key] = value
                 lock_file.parent.mkdir(parents=True, exist_ok=True)
                 lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
+            write_state(state_dir, state)
         except (OSError, ValueError):
             try:
+                for path, original in snapshots.items():
+                    if original is None:
+                        if path.exists():
+                            path.unlink()
+                    elif not path.exists() or path.read_bytes() != original:
+                        path.write_bytes(original)
                 for path in reversed(created):
                     if is_link(path):
                         unlink_link(path)
