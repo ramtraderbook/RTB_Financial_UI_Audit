@@ -2,6 +2,27 @@ from helpers import *
 
 
 class MissingInstallTests(unittest.TestCase):
+    def test_install_rejects_wrong_lock_source(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        before = lock.read_bytes()
+        state = self.home / 'state/state.json'
+        before_state = state.read_bytes() if state.exists() else None
+        target = self.home / '.agents/skills/visualization'
+        copy = self.home / '.claude/skills/visualization'
+        def runner(command):
+            for path in (target, copy):
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            lock.write_text(json.dumps({'skills': {'visualization': {'source': 'wrong/repo'}}}), encoding='utf-8')
+            return 0
+        with mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'visualization')), (1, 'failed'))
+        self.assertFalse(target.exists())
+        self.assertFalse(copy.exists())
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual(state.read_bytes() if state.exists() else None, before_state)
+
     def test_rejected_install_quarantines_new_wildcard_matches(self):
         manifest = module.read_json(module.MANIFEST, {})
         manifest['candidate_locations'].append('~/wild/*/{name}')
@@ -26,7 +47,7 @@ class MissingInstallTests(unittest.TestCase):
             for path in (target, copy):
                 path.mkdir(parents=True)
                 (path / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
-            lock.write_text(json.dumps({'skills': {'visualization': {}}}), encoding='utf-8')
+            lock.write_text(json.dumps({'skills': {'visualization': {'source': 'atlassian-labs/data-visualization-skill'}}}), encoding='utf-8')
             return 0
         with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'write_state', side_effect=OSError('state failed')):
             code, result = self.execute_update()
@@ -63,6 +84,10 @@ class MissingInstallTests(unittest.TestCase):
             copy = self.home / '.claude/skills/visualization'
             copy.mkdir(parents=True)
             (copy / 'SKILL.md').write_text('---\nname: visualization\ndescription: Valid\n---\n', encoding='utf-8')
+            lock = self.home / '.agents/.skill-lock.json'
+            data = json.loads(lock.read_text(encoding='utf-8'))
+            data['skills']['visualization']['source'] = 'atlassian-labs/data-visualization-skill'
+            lock.write_text(json.dumps(data), encoding='utf-8')
             return 0
         with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module.shutil, 'which', return_value=None):
             code, result = self.execute_update('--dry-run')

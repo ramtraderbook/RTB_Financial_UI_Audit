@@ -34,6 +34,10 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                 continue
             if dep['install_method'] != 'skills-cli' or not dep.get('auto_safe'):
                 continue
+            expected_source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
+            def approved_lock(entries):
+                entry = entries.get(name)
+                return isinstance(entry, dict) and isinstance(entry.get('source'), str) and entry['source'].lower() == expected_source.lower()
             item = {'name': name}
             results.append(item)
             valid_location = any(not loc['issues'] for loc in info['locations'])
@@ -90,7 +94,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     new_lock = api['read_lock'](home)
                     installed = api['resolve_dependency'](dep, manifest, home, new_lock, {})
                     valid = (code == 0 and not warnings and installed['resolved_path'] and not installed['issues']
-                             and name in new_lock and all(installed['agents'][agent]['visible'] for agent in agents))
+                             and approved_lock(new_lock) and all(installed['agents'][agent]['visible'] for agent in agents))
                 except Exception:
                     valid = False
                 if valid:
@@ -130,8 +134,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
             if name not in lock or not lock[name].get('skillFolderHash'):
                 item.update(status='needs_authorization', reason='lock entry missing')
                 continue
-            expected_source = dep.get('upstream_repo', '').removeprefix('https://github.com/').removesuffix('.git').rstrip('/')
-            if lock[name].get('source', '').lower() != expected_source.lower():
+            if not approved_lock(lock):
                 item.update(status='needs_authorization', reason='lock source does not match verified manifest source')
                 continue
             unsafe = [issue for issue in info['issues'] if issue in ('locally_modified', 'stub', 'divergent', 'duplicate', 'missing', 'invalid frontmatter', 'invalid name', 'missing description', 'unreadable')]
@@ -160,11 +163,20 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                 code = api['run_command'](command)
                 warnings = getattr(code, 'warning_lines', [])
                 warning_markers = getattr(code, 'warning_markers', [])
-                valid = code == 0 and not warnings and not api['frontmatter'](target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
+                valid = code == 0 and not warnings and approved_lock(api['read_lock'](home)) and not api['frontmatter'](target, name, dep.get('aliases', [])) and all((target / p).is_file() for p in expected)
                 copy_problems = api['divergent_copies'](info, target) if valid else []
             except Exception:
                 valid = False
                 copy_problems = []
+            if valid and not copy_problems:
+                try:
+                    api['record_baseline'](state, name, api['content_hash'](target))
+                    state.pop('last_check', None)
+                    api['write_state'](state_dir, state)
+                except Exception:
+                    valid = False
+                    state = api['read_json'](state_dir / 'state.json', {})
+                    baselines = state.setdefault('baselines', {})
             if copy_problems or not valid:
                 api['restore_backup'](backup, target)
                 original_lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,9 +187,6 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                     item.update(warning_lines=warnings, warning_markers=warning_markers)
                 failed = True
             else:
-                api['record_baseline'](state, name, api['content_hash'](target))
-                state.pop('last_check', None)
-                api['write_state'](state_dir, state)
                 item.update(status='updated', backup=str(backup))
                 updated = True
             api['append_log'](state_dir, name, item['status'], stamp)

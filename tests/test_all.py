@@ -2,6 +2,62 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_recovery_continues_after_restore_error_and_state_failure(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        state = self.home / 'state/state.json'
+        other = self.home / '.agents/skills/visualization/SKILL.md'
+        for mode in ('restore', 'state'):
+            with self.subTest(mode=mode):
+                before_lock, before_state, before_other = lock.read_bytes(), state.read_bytes(), other.read_bytes()
+                def runner(command):
+                    (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+                    other.write_text(before_other.decode() + 'Updated\n', encoding='utf-8')
+                    lock.write_text('{}', encoding='utf-8')
+                    return 1 if mode == 'restore' else 0
+                original_restore = module.restore_backup
+                def restore(backup, target):
+                    if mode == 'restore' and target.name == 'design-review':
+                        raise OSError('inaccessible')
+                    return original_restore(backup, target)
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'restore_backup', side_effect=restore), mock.patch.object(module, 'write_state', side_effect=OSError('state failed') if mode == 'state' else module.write_state), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = module.main(['update-all', '--json'])
+                data = json.loads(out.getvalue())
+                self.assertEqual((code, err.getvalue(), data['status']), (1, '', 'failed'))
+                self.assertEqual(other.read_bytes(), before_other)
+                self.assertEqual(lock.read_bytes(), before_lock)
+                self.assertEqual(state.read_bytes(), before_state)
+                if mode == 'restore':
+                    items = {item['name']: item for item in data['skills']}
+                    self.assertEqual(items['design-review']['validation'], 'restore_failed')
+                    self.assertIn('inaccessible', items['design-review']['restore_error'])
+                    self.assertEqual(items['visualization']['validation'], 'restored')
+                    (self.skill / 'SKILL.md').write_text(self.original, encoding='utf-8')
+                else:
+                    self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
+    def test_recovery_continues_when_destination_is_a_file(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        before_lock = lock.read_bytes()
+        other = self.home / '.agents/skills/visualization/SKILL.md'
+        before_other = other.read_bytes()
+        def runner(command):
+            self.skill.rename(self.home / 'displaced-skill')
+            self.skill.write_text('replacement file', encoding='utf-8')
+            other.write_text('broken', encoding='utf-8')
+            lock.write_text('{}', encoding='utf-8')
+            return 1
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, 'run_command', side_effect=runner), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['update-all', '--json'])
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, err.getvalue(), data['status']), (1, '', 'failed'))
+        self.assertEqual(other.read_bytes(), before_other)
+        self.assertEqual(lock.read_bytes(), before_lock)
+        items = {item['name']: item for item in data['skills']}
+        self.assertIn(items['design-review']['validation'], ('restored', 'restore_failed'))
+        self.assertEqual(items['visualization']['validation'], 'restored')
+
     def test_new_lock_removed_on_failed_global_update(self):
         lock = self.home / '.agents/.skill-lock.json'
         lock.unlink()

@@ -2,6 +2,29 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_rejects_changed_or_missing_manager_source_and_state_failure(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        state = self.home / 'state/state.json'
+        for mode in ('missing', 'changed', 'state'):
+            with self.subTest(mode=mode):
+                before_lock, before_state = lock.read_bytes(), state.read_bytes()
+                def runner(command):
+                    (self.skill / 'SKILL.md').write_text(self.original + 'Updated\n', encoding='utf-8')
+                    data = json.loads(before_lock)
+                    if mode == 'missing':
+                        del data['skills']['design-review']
+                    elif mode == 'changed':
+                        data['skills']['design-review']['source'] = 'wrong/repo'
+                    lock.write_text(json.dumps(data), encoding='utf-8')
+                    return 0
+                with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner), mock.patch.object(module, 'write_state', side_effect=OSError('state failed') if mode == 'state' else module.write_state):
+                    code, result = self.run_update()
+                self.assertEqual((code, next(d['status'] for d in result['deps'] if d['name'] == 'design-review')), (1, 'failed'))
+                self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+                self.assertEqual(lock.read_bytes(), before_lock)
+                self.assertEqual(json.loads(state.read_bytes())['baselines'], json.loads(before_state)['baselines'])
+                self.assertEqual(json.loads(state.read_bytes())['tracked_baselines'], json.loads(before_state)['tracked_baselines'])
+
     def test_offline_cached_update_does_not_run_manager(self):
         checked = {'deps': [{'name': 'design-review', 'update_status': 'update_available'}], 'offline': True}
         before = (self.skill / 'SKILL.md').read_bytes()

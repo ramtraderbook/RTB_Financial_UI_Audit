@@ -99,34 +99,46 @@ def update_all(dry_run=False, offline=False, force=False, *, api):
         except Exception:
             valid = False
             copy_problems = []
+        if valid and not copy_problems:
+            try:
+                for dep, target, _, _, _, _ in backups:
+                    api['record_baseline'](state, dep['name'], api['content_hash'](target))
+                state['tracked_baselines'] = tracked_baselines
+                state['baselines'] = baselines
+                state.pop('last_check', None)
+                api['write_state'](state_dir, state)
+            except Exception:
+                valid = False
         if copy_problems or not valid:
-            for dep, target, _, backup, stamp, _ in backups:
-                api['restore_backup'](backup, target)
+            for item, (dep, target, _, backup, stamp, _) in zip(result['skills'], backups):
+                try:
+                    api['restore_backup'](backup, target)
+                    item['validation'] = 'restored'
+                except Exception as exc:
+                    item['validation'] = 'restore_failed'
+                    item['restore_error'] = str(exc)
                 try:
                     api['append_log'](state_dir, dep['name'], 'update_all_failed', stamp)
                 except Exception:
                     pass
-            if original_lock is not None:
-                original_lock_path.write_bytes(original_lock)
-            elif os.path.lexists(original_lock_path):
-                original_lock_path.unlink()
-            for item in result['skills']:
-                item['validation'] = 'restored'
+            try:
+                if original_lock is not None:
+                    original_lock_path.write_bytes(original_lock)
+                elif os.path.lexists(original_lock_path):
+                    original_lock_path.unlink()
+                result['lock_recovery'] = 'restored'
+            except Exception as exc:
+                result['lock_recovery'] = 'restore_failed'
+                result['lock_restore_error'] = str(exc)
             if warnings:
                 result.update(status='needs_authorization', message='manager reported warnings', warning_lines=warnings, warning_markers=warning_markers)
             else:
-                result.update(status='failed', message='Global update failed; managed backups restored.')
+                result.update(status='failed', message='Global update failed; recovery attempted.')
             return 1, result
-        for dep, target, _, _, stamp, _ in backups:
-            digest = api['content_hash'](target)
-            api['record_baseline'](state, dep['name'], digest)
+        for dep, _, _, _, stamp, _ in backups:
             api['append_log'](state_dir, dep['name'], 'updated_all', stamp)
         for item in result['skills']:
             item['validation'] = 'ok'
-        state['tracked_baselines'] = tracked_baselines
-        state['baselines'] = baselines
-        state.pop('last_check', None)
-        api['write_state'](state_dir, state)
         refresh = 'unavailable'
         if shutil.which('gentle-ai'):
             try:
