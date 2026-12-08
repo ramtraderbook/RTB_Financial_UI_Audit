@@ -68,7 +68,7 @@ After a PATH wrapper is installed, use `rtb-ui-update`; without one, replace it 
 | `rtb-ui-update update-all` | Explicitly update global Skills CLI skills; not normal audit preflight |
 | `rtb-ui-update rollback [<dep>] [--to <timestamp>]` | List backups, or restore a dependency's selected or latest backup |
 
-The commands above accept `--json`, `--dry-run`, `--offline`, `--project <dir>`, `--no-probes`, `--max-age <minutes>` and `--policy auto-safe|check-only`. `--project` enables project-level tool checks; `--max-age` reuses a recent check when the lock is unchanged. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.
+The commands above accept `--json`, `--dry-run`, `--offline`, `--project <dir>`, `--no-probes`, `--max-age <minutes>` and `--policy auto-safe|check-only`. `--project` enables project-level tool checks; `check --save-cache` explicitly saves an online check, and `--max-age` reuses a recent saved check when the lock is unchanged. Plain `check` does not write files. `check-only` does not update dependencies. Use `--dry-run` to preview changes. Review warnings, local modifications and compatibility before updating; `update` exits 3 on lock contention.
 
 `install` and `uninstall` also accept `--agent-dir <dir>` (repeatable) and `--bin-dir <dir>`, plus the common flags above and `-h` / `--help`. `install` alone accepts `--force`, which replaces foreign links but never real files or directories. For example:
 
@@ -89,7 +89,7 @@ After installation or updates, use `/reload` or restart Pi/Gentle Shell, then `/
 
 ## Limitations
 
-- Skills CLI 1.10.1 has no `check` command. This tool compares lock hashes with the GitHub trees API; unauthenticated requests are limited to 60 per hour. Offline or failed checks are unknown, not up to date.
+- This tool tries Skills CLI `check` first and falls back to the GitHub trees API when the manager fails or does not report a source; unauthenticated GitHub requests are limited to 60 per hour. Offline or failed checks are unknown, not up to date.
 - Skills CLI can create separate per-agent copies on Windows. Divergent copies or stubs need attention and can block updates.
 - `gentle-ui-design` is not natively available to Codex or Claude Code; resolve and load its actual package path where available.
 - DOM-based inspection can miss Canvas and WebGL content; supplement it with screenshots, visual checks and profiling.

@@ -374,7 +374,7 @@ def manager_check():
         return None
 
 
-def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
+def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True, save_cache=True):
     home = user_home()
     state_dir = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit')
     state_path = state_dir / 'state.json'
@@ -398,7 +398,7 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
     inventory = collect(dry_run=True, no_probes=True)
     installed = {dep['name']: dep for dep in inventory['deps']}
     manager_result = manager_check() if use_manager and not offline else None
-    checked_sources, updates = parse_manager_check(manager_result.stdout) if manager_result is not None else (set(), set())
+    checked_sources, updates = parse_manager_check(manager_result.stdout) if manager_result is not None and manager_result.returncode in (0, 1) else (set(), set())
     checked_sources = {source.lower() for source in checked_sources}
     trees = {}
     entries = []
@@ -442,7 +442,7 @@ def check_updates(dry_run=False, offline=False, max_age=None, use_manager=True):
               'manager_exit_code': manager_result.returncode if manager_result is not None else None,
               'message': 'Offline: upstream updates could not be fully checked; using local state.' if unavailable else 'Upstream check completed.',
               'reused': False}
-    if not dry_run and not offline:
+    if save_cache and not dry_run and not offline:
         state['last_check'] = result
         write_state(state_dir, state)
     return result
@@ -1127,6 +1127,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('status', 'doctor', 'check', 'update', 'update-all'):
         command_parser = sub.add_parser(name, parents=[common])
+        if name == 'check':
+            command_parser.add_argument('--save-cache', action='store_true', help='save the online check for later reuse')
         if name == 'update-all':
             command_parser.add_argument('--force', action='store_true', help='allow backed-up locally modified tracked skills')
     for name in ('install', 'uninstall'):
@@ -1153,7 +1155,7 @@ def main(argv=None):
             print(data['message'])
         return code
     if args.command == 'check' or (args.command in ('update', 'update-all') and getattr(args, 'policy', 'auto-safe') == 'check-only'):
-        data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None))
+        data = check_updates(getattr(args, 'dry_run', False), getattr(args, 'offline', False), getattr(args, 'max_age', None), save_cache=getattr(args, 'save_cache', False))
         if args.command == 'update':
             manifest = read_json(MANIFEST, {})
             by_name = {dep['name']: dep for dep in manifest['dependencies']}

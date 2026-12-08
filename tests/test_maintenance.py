@@ -129,6 +129,23 @@ sys.exit(m.main(sys.argv[2:]))
         result = self.run_check('--offline', '--dry-run')
         self.assertEqual(next(d for d in result['deps'] if d['name'] == 'visualization')['check_method'], 'offline')
 
+    def test_failed_manager_check_does_not_trust_source_header(self):
+        result = subprocess.CompletedProcess([], 2, 'Checking skills from source: owner/repo\n', 'fatal')
+        tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'new'}]}
+        with mock.patch.object(module, 'manager_check', return_value=result), mock.patch.object(module, 'fetch_tree', return_value=tree):
+            data = self.run_check('--dry-run')
+        item = next(d for d in data['deps'] if d['name'] == 'visualization')
+        self.assertEqual((item['check_method'], item['update_status']), ('github', 'update_available'))
+
+    def test_online_check_preserves_state_bytes(self):
+        state = self.home / 'state/state.json'
+        state.parent.mkdir()
+        original = b'{"other": 1}\n'
+        state.write_bytes(original)
+        with mock.patch.object(module, 'fetch_tree', return_value={'tree': []}):
+            self.run_check()
+        self.assertEqual(state.read_bytes(), original)
+
     def test_offline_check_preserves_state_bytes(self):
         state = self.home / 'state/state.json'
         state.parent.mkdir()
@@ -143,7 +160,7 @@ sys.exit(m.main(sys.argv[2:]))
     def test_check_compares_tree_hashes_once_per_source_and_reuses(self):
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
         with mock.patch.object(module, 'fetch_tree', return_value=tree, create=True) as fetch:
-            data = self.run_check()
+            data = self.run_check('--save-cache')
             self.assertEqual(fetch.call_count, 1)
             deps = {d['name']: d for d in data['deps']}
             self.assertEqual(deps['visualization']['update_status'], 'up_to_date')
@@ -168,7 +185,7 @@ sys.exit(m.main(sys.argv[2:]))
     def test_check_cache_invalidated_by_lock_change(self):
         tree = {'tree': [{'path': 'skills/v', 'type': 'tree', 'sha': 'same'}, {'path': 'skills/d', 'type': 'tree', 'sha': 'new'}]}
         with mock.patch.object(module, 'fetch_tree', return_value=tree) as fetch:
-            self.run_check()
+            self.run_check('--save-cache')
             lock = self.home / '.agents/.skill-lock.json'
             data = json.loads(lock.read_text(encoding='utf-8'))
             data['skills']['design-review']['skillFolderHash'] = 'new'
