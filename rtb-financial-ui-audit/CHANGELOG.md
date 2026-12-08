@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Require explicit audit coverage and provisional scores when required checks are incomplete.
 - Hardened state handling and maintenance locks, backup recovery, installation conflict handling, CLI option validation and MCP probing.
 - Clarified supported per-command options and the backup-and-replace behavior of forced shim installation.
 - Fail safely when a shim cannot be atomically replaced, leaving the existing launcher unchanged.

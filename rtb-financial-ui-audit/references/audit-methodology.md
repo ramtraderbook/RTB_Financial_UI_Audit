@@ -38,6 +38,24 @@ Audit-only modes stop before application edits; verification checks without edit
 - [ ] Supplement DOM inspection with real captures, visual tests and appropriate profiling: Canvas, WebGL and SVG defects may not be detected by DOM-only tooling.
 - [ ] Scrub sensitive information from captures and evidence.
 
+## Coverage checklist
+
+For `audit` and `deep`, start the report with Coverage. List each of the nine [scorecard](scorecard.md) dimensions and each check below, plus every other applicable check in this methodology and the selected scope. Give each a status: `verified` with evidence, `partial` with what is missing, `not checked` with a reason, or `not applicable` with a reason. Do not infer verification from a tool being available.
+
+- Project discovery: repository, instructions, product goals and users, modules and routes, technologies and charts, components and tokens, tests, operating constraints, preservation requirements and scope.
+- Preflight: dependency status, sources, issues and effective versions.
+- Baseline: safe before captures and reproducibility metadata; data, time and state control; sensitive-data scrubbing; DOM and rendered Canvas, WebGL or SVG evidence as applicable.
+- Visual and technical review: hierarchy, typography, color, spacing, density, tables, charts, DOM, CSS and components; selected profile and financial standards.
+- Interaction states: sorting, hover, focus and keyboard operation where applicable.
+- Themes: light and dark when the product supports them.
+- Accessibility: axe-core automated checks and manual contrast review.
+- Responsive widths: 1920 × 1080, 2560 × 1440, 1440 × 900 and 1366 × 768 as relevant, plus mobile where appropriate.
+- Performance: actual measurement or profiling.
+- Financial fidelity: verify displayed data against its payload or source.
+- Consolidation: deduplication, root cause, impact, severity, effort, confidence and evidence classification.
+
+Percentage = verified applicable checks / planned applicable checks × 100; exclude only checks explicitly marked not applicable with a reason. Disclose counts and exclusions; if no checks are applicable, report coverage as unavailable rather than inventing a percentage. Partial and not-checked checks remain in the denominator. A final/complete score requires every required check verified or explicitly not applicable with a reason; otherwise any score is provisional with coverage, and the report ends with missing checks and an offer to complete them. `quick` is a partial pass and never gives a final score.
+
 ## Tool routing
 
 | Need | Route and limitation |

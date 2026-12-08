@@ -69,7 +69,9 @@ For `status --json`, read each selected dependency's `deps[].resolved_path` SKIL
 
 ## Output Contract
 
-Use Markdown: executive summary, dependency versions, coverage, prioritized findings with evidence and confidence, risks, effort, unevaluated areas and verification plan. After fixes include changed files, actual tests, before/after evidence, regressions and pending work. JSON is optional; never invent scores or test results.
+For every `audit` and `deep` report, start with a Coverage block listing all nine scorecard dimensions and every required methodology check as `verified` (evidence), `partial` (what is missing), `not checked` (reason), or `not applicable` (reason). Count only verified applicable checks in the coverage percentage; exclude justified not-applicable checks and disclose the denominator. A score is final/complete only when every required check is verified or explicitly not applicable with a reason. Otherwise label any score `provisional` with the coverage percentage, never present the report as complete, and end with the missing checks and an offer to complete them. `quick` is always a partial pass and never has a final score. Follow the [methodology](references/audit-methodology.md) and [report template](templates/audit-report.md) for the checklist.
+
+Use Markdown: coverage first for `audit` and `deep`, then executive summary, dependency versions, prioritized findings with evidence and confidence, risks, effort, unevaluated areas and verification plan. After fixes include changed files, actual tests, before/after evidence, regressions and pending work. JSON is optional; never invent scores or test results.
 
 ## References
 

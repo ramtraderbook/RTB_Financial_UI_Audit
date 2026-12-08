@@ -1,6 +1,11 @@
-# Deep audit report
+# Audit report
 
-Do not invent scores, test results or evidence. P0 blocks approval regardless of score; do not claim comprehensive approval when essential checks are missing. Exclude sensitive data from captures, reports and logs. Request approval before any project fix.
+## Coverage
+- Scope and method; modules, screens, states, browsers and viewports evaluated:
+- List all nine [scorecard dimensions](../references/scorecard.md) and every [required methodology check](../references/audit-methodology.md#coverage-checklist): `verified` (evidence), `partial` (what is missing), `not checked` (reason), or `not applicable` (reason).
+- Coverage: <verified applicable checks / planned applicable checks> = <%>; disclose counts and justified exclusions. If no checks apply, report coverage as unavailable. Partial and not-checked checks remain in the denominator.
+
+Do not invent scores, test results or evidence. P0 blocks approval regardless of score. Exclude sensitive data from captures, reports and logs. Request approval before any project fix.
 
 ## Executive summary
 - Project, audience, scope, date, mode and environment:
@@ -10,13 +15,8 @@ Do not invent scores, test results or evidence. P0 blocks approval regardless of
 | Dependency/tool | Source | Effective version/commit | Used for | Availability/limitations |
 |---|---|---|---|---|
 
-## Coverage
-- Scope and method; modules, screens, states, browsers and viewports evaluated:
-- Coverage: <evaluated count / planned applicable count> = <%>; define the denominator and exclusions.
-- Not evaluated and why, including missing essential checks:
-
 ## Scorecard
-Record the profile and justified weights (sum 100). Grade 0–100 only when supported; mark unevaluated rather than inventing a score. Report coverage alongside any aggregate and do not imply missing checks passed.
+Record the profile and justified weights (sum 100). Grade 0–100 only when supported; mark unevaluated rather than inventing a score. A score is final/complete only if every required check is verified or explicitly not applicable with a reason. Otherwise label any score provisional with coverage; do not present the report as complete. Quick mode is a partial pass and never gives a final score.
 | Category | Weight | Score / 100 or not evaluated | Evidence | Evaluated |
 |---|---:|---|---|---|
 | | | | | |
@@ -36,3 +36,6 @@ Use [issue-template.md](issue-template.md) for each finding; distinguish verifie
 
 ## Approval request
 Approve which specific proposed fixes, if any? Do not modify the application before approval.
+
+## Missing checks
+For an incomplete audit, list each partial or not-checked check and offer to complete it.

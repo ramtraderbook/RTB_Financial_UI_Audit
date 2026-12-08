@@ -12,6 +12,17 @@
     "findings",
     "limitations"
   ],
+  "allOf": [
+    {
+      "if": {"properties": {"scorecard": {"properties": {"score_status": {"const": "final"}}, "required": ["score_status"]}}, "required": ["scorecard"]},
+      "then": {
+        "properties": {
+          "metadata": {"properties": {"mode": {"not": {"const": "quick"}}}},
+          "coverage": {"properties": {"entries": {"items": {"properties": {"status": {"enum": ["verified", "not applicable"]}}}}}}
+        }
+      }
+    }
+  ],
   "properties": {
     "metadata": {
       "type": "object",
@@ -78,7 +89,8 @@
         "evaluated",
         "planned_applicable",
         "percentage",
-        "not_evaluated"
+        "not_evaluated",
+        "entries"
       ],
       "properties": {
         "evaluated": {
@@ -90,7 +102,7 @@
           "minimum": 0
         },
         "percentage": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0,
           "maximum": 100
         },
@@ -100,18 +112,39 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "description": "List all nine scorecard dimensions and every required methodology check. Each detail gives evidence, missing work, or a reason as appropriate.",
+          "items": {
+            "type": "object",
+            "required": ["kind", "name", "status", "detail"],
+            "properties": {
+              "kind": {"enum": ["dimension", "check"]},
+              "name": {"type": "string", "minLength": 1},
+              "status": {"enum": ["verified", "partial", "not checked", "not applicable"]},
+              "detail": {"type": "string", "minLength": 1}
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false,
-      "description": "State denominator and exclusions; do not claim comprehensive approval when essential checks are missing."
+      "description": "Percentage is verified applicable checks divided by planned applicable checks; exclude justified not-applicable checks. Use null when none apply. List missing checks in not_evaluated and offer to complete them in the report."
     },
     "scorecard": {
       "type": "object",
       "required": [
         "profile",
-        "categories"
+        "categories",
+        "score_status"
       ],
       "properties": {
+        "score_status": {
+          "enum": ["final", "provisional"],
+          "description": "Final only when all required checks are verified or justified not applicable; quick is always provisional."
+        },
         "profile": {
           "type": "string",
           "minLength": 1
