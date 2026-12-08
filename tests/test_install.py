@@ -349,6 +349,51 @@ class InstallTests(unittest.TestCase):
         self.assertIn(b'partial', [p.read_bytes() for p in (marker.parent / 'backups/shims').glob('*/rtb-ui-update')])
         self.assertFalse(marker.exists())
 
+    def test_stale_lock_recovers_with_and_without_journal(self):
+        from rtb_ui import install
+        self.assertEqual(self.run_cli('install')[0], 0)
+        shim = self.home / 'bin/rtb-ui-update'
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        lock = marker.with_suffix('.lock')
+        lock.mkdir()
+        (lock / 'owner.json').write_text(json.dumps({'pid': 123, 'created': 1}))
+        os.utime(lock, (1, 1))
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertFalse(lock.exists())
+        original = f'#!/bin/bash\nexec bash "{SCRIPT.parent / "rtb-ui-update.sh"}" "$@"\n'.encode()
+        new = install.shell_shim(SCRIPT.parent / 'rtb-ui-update.sh').encode()
+        shim.write_bytes(original)
+        backup = marker.parent / 'backups/shims/fixture/rtb-ui-update'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        info = shim.stat()
+        journal = {'shim': str(shim), 'backup': str(backup), 'st_dev': info.st_dev, 'st_ino': info.st_ino,
+                   'original_sha256': hashlib.sha256(original).hexdigest(), 'original_length': len(original),
+                   'new_sha256': hashlib.sha256(new).hexdigest(), 'new_length': len(new)}
+        marker.write_text(json.dumps(journal))
+        shim.write_bytes(new[:10] + original[10:])
+        lock.mkdir()
+        os.utime(lock, (1, 1))
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertFalse(marker.exists())
+        self.assertFalse(lock.exists())
+
+    def test_owned_shim_clears_legacy_journal_without_backup(self):
+        self.assertEqual(self.run_cli('install')[0], 0)
+        shim = self.home / 'bin/rtb-ui-update'
+        original = shim.read_bytes()
+        marker = self.home / 'state/shim-recovery.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({'shim': str(shim), 'backup': str(marker.parent / 'backups/shims/missing/rtb-ui-update')}))
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0, result)
+        self.assertEqual(shim.read_bytes(), original)
+        self.assertFalse(marker.exists())
+
     def test_live_lock_protects_unparseable_journal(self):
         self.assertEqual(self.run_cli('install')[0], 0)
         marker = self.home / 'state/shim-recovery.json'

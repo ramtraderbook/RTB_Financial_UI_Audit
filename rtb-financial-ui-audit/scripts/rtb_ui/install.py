@@ -102,6 +102,13 @@ def verified_shim_fd(path, info, read=False, readonly=False):
     return fd
 
 
+def remove_shim_lock(lock):
+    owner = lock / 'owner.json'
+    if owner.exists():
+        owner.unlink()
+    os.rmdir(lock)
+
+
 def refresh_owned_shim(path, content, existing, info, home):
     backup = backup_shim(path, existing, home)
     marker = Path(os.environ.get('RTB_UI_AUDIT_HOME') or home / '.rtb-financial-ui-audit') / 'shim-recovery.json'
@@ -128,12 +135,13 @@ def refresh_owned_shim(path, content, existing, info, home):
                 raise
             os.mkdir(lock)
             locked = True
+            (lock / 'owner.json').write_text(json.dumps({'pid': os.getpid(), 'created': time.time()}), encoding='utf-8')
             if marker.exists():
                 raise FileExistsError(f'journal already exists: {marker}')
             os.replace(temp_path, marker)
     except BaseException:
         if locked:
-            os.rmdir(lock)
+            remove_shim_lock(lock)
         os.close(fd)
         raise
     finally:
@@ -158,7 +166,7 @@ def refresh_owned_shim(path, content, existing, info, home):
     finally:
         os.close(fd)
         if locked:
-            os.rmdir(lock)
+            remove_shim_lock(lock)
     return backup
 
 
@@ -184,8 +192,16 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
     replaced = None
     warnings = []
     lock = marker.with_suffix('.lock')
-    if not uninstall and lock.exists() and not marker.exists():
-        return 1, {'actions': [{'path': str(lock), 'status': 'failed', 'reason': 'shim recovery in progress'}], 'warning': '', 'registry_refresh': 'not run', 'message': 'Shim recovery failed.'}
+    stale_lock = False
+    if not uninstall and lock.exists():
+        try:
+            stale_lock = lock.is_dir() and time.time() - lock.stat().st_mtime >= 600
+            if not stale_lock:
+                raise OSError('shim recovery in progress')
+            if not dry_run:
+                remove_shim_lock(lock)
+        except OSError as exc:
+            return 1, {'actions': [{'path': str(lock), 'status': 'failed', 'reason': str(exc)}], 'warning': '', 'registry_refresh': 'not run', 'message': 'Shim recovery failed.'}
     if not uninstall and marker.exists():
         try:
             try:
@@ -193,22 +209,23 @@ def install_skill(uninstall=False, dry_run=False, force=False, agent_dirs=None, 
                 if not isinstance(journal, dict): raise ValueError('invalid journal')
             except (ValueError, UnicodeError):
                 safe = all((not p.exists() and not p.is_symlink()) or (p.is_file() and not p.is_symlink() and shim_owned(p.read_bytes(), canonical / 'scripts' / ('rtb-ui-update.cmd' if p.suffix == '.cmd' else 'rtb-ui-update.sh'))) for p in shims)
-                if not safe or not lock.is_dir() or time.time() - lock.stat().st_mtime < 600:
+                if not safe or not stale_lock:
                     raise ValueError(f'unparseable shim recovery journal: {marker}')
                 if not dry_run:
                     marker.unlink()
-                    os.rmdir(lock)
                 journal = None
             if journal is None:
                 raise StopIteration
-            if lock.exists():
-                raise ValueError(f'shim recovery in progress: {lock}')
             path = Path(journal['shim'])
             backup = Path(journal['backup'])
             if path not in shims or backup.name != path.name or not backup.resolve().is_relative_to((marker.parent / 'backups/shims').resolve()):
                 raise ValueError('invalid shim recovery paths')
             target = canonical / 'scripts' / ('rtb-ui-update.cmd' if path.suffix == '.cmd' else 'rtb-ui-update.sh')
             if not path.exists() and not path.is_symlink():
+                if not dry_run:
+                    marker.unlink()
+                raise StopIteration
+            if not path.is_symlink() and path.is_file() and shim_owned(path.read_bytes(), target):
                 if not dry_run:
                     marker.unlink()
                 raise StopIteration
