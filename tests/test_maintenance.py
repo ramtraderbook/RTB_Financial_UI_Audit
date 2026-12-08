@@ -245,6 +245,35 @@ class UpdateTests(unittest.TestCase):
             self.assertFalse(lock.exists())
             runner.assert_not_called()
 
+    def test_failed_update_preserves_excluded_files(self):
+        secret = self.skill / '.env'
+        secret.write_text('fixture', encoding='utf-8')
+        def runner(command):
+            (self.skill / 'SKILL.md').write_text('invalid', encoding='utf-8')
+            (self.skill / 'added.txt').write_text('new', encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=runner):
+            code, data = self.run_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d for d in data['deps'] if d['name'] == 'design-review')['status'], 'failed')
+        self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+        self.assertFalse((self.skill / 'added.txt').exists())
+
+    def test_rollback_preserves_excluded_files(self):
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=lambda command: 0), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, _ = self.run_update()
+        self.assertEqual(code, 0)
+        secret = self.skill / '.env'
+        secret.write_text('fixture', encoding='utf-8')
+        (self.skill / 'added.txt').write_text('new', encoding='utf-8')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual(code, 0)
+        self.assertEqual(secret.read_text(encoding='utf-8'), 'fixture')
+        self.assertFalse((self.skill / 'added.txt').exists())
+
     def test_failed_validation_restores(self):
         lock = self.home / '.agents/.skill-lock.json'
         original_lock = lock.read_bytes()

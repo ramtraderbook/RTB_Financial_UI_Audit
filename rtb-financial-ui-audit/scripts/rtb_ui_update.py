@@ -505,6 +505,45 @@ def backup_skill(state_dir, name, target, info, lock_entry):
     return backup, stamp
 
 
+def restore_skill(source, target):
+    """Restore managed files without touching excluded entries in the target."""
+    target.mkdir(parents=True, exist_ok=True)
+    def remove_managed(directory):
+        for entry in directory.iterdir():
+            if excluded_entry(entry):
+                continue
+            if entry.is_dir():
+                remove_managed(entry)
+                if not any(entry.iterdir()):
+                    entry.rmdir()
+            else:
+                entry.unlink()
+    def restore_dir(src, dst):
+        for entry in dst.iterdir():
+            if excluded_entry(entry):
+                continue
+            saved = src / entry.name
+            if entry.is_dir():
+                if saved.is_dir():
+                    restore_dir(saved, entry)
+                else:
+                    remove_managed(entry)
+                    if not any(entry.iterdir()):
+                        entry.rmdir()
+            elif not saved.is_file():
+                entry.unlink()
+        for saved in src.iterdir():
+            dest = dst / saved.name
+            if excluded_entry(dest):
+                continue
+            if saved.is_dir():
+                dest.mkdir(exist_ok=True)
+                restore_dir(saved, dest)
+            else:
+                shutil.copy2(saved, dest)
+    restore_dir(source, target)
+
+
 def append_log(state_dir, name, status, stamp):
     log = state_dir / 'logs' / 'maintenance.log'
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -587,8 +626,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None):
                 item.update(status='failed', reason='; '.join(copy_problems), backup=str(backup))
                 failed = True
             elif not valid:
-                shutil.rmtree(target)
-                shutil.copytree(backup / 'skill', target, symlinks=True)
+                restore_skill(backup / 'skill', target)
                 original_lock_path.write_bytes(original_lock)
                 item.update(status='failed', reason='update or validation failed; backup restored', backup=str(backup))
                 failed = True
@@ -684,9 +722,7 @@ def update_all(dry_run=False, offline=False):
             return 1, result
         if not valid:
             for dep, target, _, backup, stamp, _ in backups:
-                if target.exists():
-                    shutil.rmtree(target)
-                shutil.copytree(backup / 'skill', target, symlinks=True)
+                restore_skill(backup / 'skill', target)
                 append_log(state_dir, dep['name'], 'update_all_failed', stamp)
             if original_lock is not None:
                 original_lock_path.write_bytes(original_lock)
@@ -750,14 +786,11 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False):
         current_lock = read_lock(home)
         backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}))
         try:
-            shutil.rmtree(target)
-            shutil.copytree(chosen / 'skill', target, symlinks=True)
+            restore_skill(chosen / 'skill', target)
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
         except (OSError, ValueError):
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.copytree(backup / 'skill', target, symlinks=True)
+            restore_skill(backup / 'skill', target)
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
         state = read_json(state_dir / 'state.json', {})
