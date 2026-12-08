@@ -1,0 +1,131 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'rtb-financial-ui-audit/scripts/rtb_ui_update.py'
+spec = importlib.util.spec_from_file_location('install_module', SCRIPT)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        patch = mock.patch.dict(os.environ, {'RTB_UI_AUDIT_USER_HOME': str(self.home), 'RTB_UI_AUDIT_HOME': str(self.home / 'state'), 'PATH': ''})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_cli(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = module.main([*args, '--json'])
+        return code, json.loads(output.getvalue())
+
+    def test_install_idempotent_uninstall(self):
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0)
+        links = [self.home / '.agents/skills/rtb-financial-ui-audit', self.home / '.claude/skills/rtb-financial-ui-audit']
+        for path in links:
+            self.assertEqual(path.resolve(), SCRIPT.parent.parent)
+        shim = self.home / 'bin/rtb-ui-update'
+        self.assertIn('rtb-ui-update.sh', shim.read_text())
+        paths = links + [shim] + ([self.home / 'bin/rtb-ui-update.cmd'] if os.name == 'nt' else [])
+        times = [p.lstat().st_mtime_ns for p in paths]
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0)
+        self.assertTrue(all(x['status'] == 'unchanged' for x in result['actions']))
+        self.assertEqual(times, [p.lstat().st_mtime_ns for p in paths])
+        code, result = self.run_cli('uninstall')
+        self.assertEqual(code, 0)
+        self.assertTrue(all(not p.exists() for p in paths))
+
+    def test_conflict_force_and_dry_run(self):
+        link = self.home / '.agents/skills/rtb-financial-ui-audit'
+        link.mkdir(parents=True)
+        code, result = self.run_cli('install', '--force')
+        self.assertEqual(code, 1)
+        self.assertTrue(link.is_dir())
+        self.assertTrue(any(x['status'] == 'conflict' for x in result['actions']))
+
+    def test_foreign_link_and_uninstall(self):
+        other = self.home / 'other'
+        other.mkdir()
+        link = self.home / '.agents/skills/rtb-financial-ui-audit'
+        link.parent.mkdir(parents=True)
+        try:
+            link.symlink_to(other, target_is_directory=True)
+        except OSError:
+            self.skipTest('directory symlink unavailable')
+        self.assertEqual(self.run_cli('uninstall')[0], 0)
+        self.assertEqual(link.resolve(), other.resolve())
+        self.assertEqual(self.run_cli('install', '--force')[0], 0)
+        self.assertEqual(link.resolve(), SCRIPT.parent.parent)
+
+    def test_dry_run(self):
+        code, result = self.run_cli('install', '--dry-run')
+        self.assertEqual(code, 0)
+        self.assertFalse(list(self.home.iterdir()))
+        self.assertTrue(all(x['status'] == 'planned' for x in result['actions']))
+
+    def test_owned_shims_update_and_uninstall(self):
+        bindir = self.home / 'bin'
+        bindir.mkdir()
+        target = SCRIPT.parent / 'rtb-ui-update.sh'
+        if os.name == 'nt':
+            target_text = '/' + target.drive[0].lower() + target.as_posix()[2:]
+        else:
+            target_text = str(target)
+        shim = bindir / 'rtb-ui-update'
+        shim.write_text(f'#!/bin/bash\nexec bash "{target_text}" "$@"\n')
+        if os.name == 'nt':
+            cmd = bindir / 'rtb-ui-update.cmd'
+            cmd.write_bytes(f'call "{SCRIPT.parent / "rtb-ui-update.cmd"}" %*\r\n'.encode())
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0)
+        self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(shim)), 'updated')
+        if os.name == 'nt':
+            self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(cmd)), 'updated')
+        self.assertEqual(self.run_cli('uninstall')[0], 0)
+        self.assertFalse(shim.exists())
+
+    def test_foreign_shim_force_backup(self):
+        shim = self.home / 'bin/rtb-ui-update'
+        shim.parent.mkdir()
+        shim.write_bytes(b'foreign\n')
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 1)
+        self.assertEqual(shim.read_bytes(), b'foreign\n')
+        self.assertTrue(any(a['status'] == 'conflict' and a['path'] == str(shim) for a in result['actions']))
+        code, result = self.run_cli('install', '--force')
+        self.assertEqual(code, 0)
+        self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(shim)), 'updated')
+        backups = list((self.home / 'state/backups/shims').glob('*/rtb-ui-update'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b'foreign\n')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junctions only')
+    def test_junction_to_canonical_is_unchanged(self):
+        link = self.home / '.agents/skills/rtb-financial-ui-audit'
+        link.parent.mkdir(parents=True)
+        import subprocess
+        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(SCRIPT.parent.parent)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        code, result = self.run_cli('install')
+        self.assertEqual(code, 0)
+        self.assertEqual(next(a['status'] for a in result['actions'] if a['path'] == str(link)), 'unchanged')
+        self.assertEqual(self.run_cli('uninstall')[0], 0)
+
+    def test_refresh(self):
+        with mock.patch.object(module.shutil, 'which', return_value='gentle-ai'), mock.patch.object(module, 'run_command', return_value=0) as runner:
+            code, result = self.run_cli('install')
+        self.assertEqual(code, 0)
+        runner.assert_called_once_with(['gentle-ai', 'skill-registry', 'refresh'])
+        self.assertEqual(result['registry_refresh'], 'ok')

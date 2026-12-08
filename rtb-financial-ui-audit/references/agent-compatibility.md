@@ -11,6 +11,12 @@ Use the repository skill directory as the canonical source and link it into disc
 
 In the diagnosed environment `~/.pi/agent/skills` and `~/.gentle-shell/agent/skills` did not exist. Do not assume `~/.codex/skills`, custom Pi directories or these absent paths are active; inspect current settings.
 
+## Installation
+
+Run `python rtb-financial-ui-audit/scripts/rtb_ui_update.py install` from the repository. It links the canonical skill into `~/.agents/skills` and `~/.claude/skills`, and installs command shims in `~/bin`. No additional Codex or Pi directory is linked by default, avoiding duplicate discovery. Use repeatable `--agent-dir PATH` for additional skills directories and `--bin-dir PATH` for shims; use the same overrides with `uninstall`. `--dry-run` previews actions, and `--json` emits structured results. `RTB_UI_AUDIT_USER_HOME` overrides the home root.
+
+Existing foreign links conflict unless `--force` is supplied; real directories are never replaced. Shims referencing this canonical scripts directory are updated when needed. Foreign shim files conflict unless `--force` is supplied, which first backs them up under `$RTB_UI_AUDIT_HOME/backups/shims/` (default `~/.rtb-financial-ui-audit/backups/shims/`). Uninstall removes only links and shims belonging to this canonical skill. Windows uses a directory symlink or, if unavailable, a junction. The installer warns if the shim directory is not on PATH and refreshes the Gentle AI registry when available. Start a new Claude Code or Codex session; use `/reload` or restart Pi/Gentle Shell. Verify discovery separately; installation alone does not prove a running agent has loaded the skill.
+
 ## Links and verification
 
 - On Windows use permitted symlinks or directory junctions; validate target and permissions. If unavailable, use explicit verifiable synchronization and detect drift instead of silently diverging copies.
