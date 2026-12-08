@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import uuid
 
 from .hashing import QUERY_SECRET_PATTERN, content_hash, excluded_entry, redact_lock_entry
 from .install import create_discovery_link
@@ -33,7 +34,8 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
             index = len(copies)
             shutil.copytree(path, backup / 'copies' / str(index), ignore=lambda root, names: [n for n in names if excluded_entry(Path(root) / n)])
             copies.append(str(path))
-    (backup / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(lock_entry), indent=2) + '\n', encoding='utf-8')
+    if save_lock:
+        (backup / 'lock-entry.json').write_text(json.dumps(redact_lock_entry(lock_entry), indent=2) + '\n', encoding='utf-8')
     links = [{'path': loc['path'], 'target': loc['resolved_path']} for loc in info.get('locations', [])
              if Path(loc['path']).is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(loc['path'])]
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp, 'copies': copies, 'links': links}
@@ -41,12 +43,28 @@ def backup_skill(state_dir, name, target, info, lock_entry, all_copies=False, sa
     return backup, stamp
 
 
-def restore_skill(source, target):
+def is_link(path):
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _: False)(path)
+
+
+def unlink_link(path):
+    if getattr(os.path, 'isjunction', lambda _: False)(path):
+        path.rmdir()
+    else:
+        path.unlink()
+
+
+def restore_skill(source, target, recovery=None):
     """Restore managed files without touching excluded entries in the target."""
+    if is_link(target):
+        raise ValueError('restore target is a link')
     target.mkdir(parents=True, exist_ok=True)
     def remove_managed(directory):
         for entry in directory.iterdir():
-            if excluded_entry(entry):
+            if excluded_entry(source / entry.name):
+                continue
+            if is_link(entry):
+                unlink_link(entry)
                 continue
             if entry.is_dir():
                 remove_managed(entry)
@@ -56,12 +74,20 @@ def restore_skill(source, target):
                 entry.unlink()
     def restore_dir(src, dst):
         for entry in dst.iterdir():
-            if excluded_entry(entry):
-                continue
             saved = src / entry.name
+            if excluded_entry(saved):
+                continue
+            if is_link(entry):
+                unlink_link(entry)
+                continue
             if entry.is_dir():
                 if saved.is_dir():
                     restore_dir(saved, entry)
+                elif saved.is_file():
+                    area = recovery or source.parent / 'replaced-files'
+                    area.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+                    shutil.move(str(entry), str(area / stamp))
                 else:
                     remove_managed(entry)
                     if not any(entry.iterdir()):
@@ -72,7 +98,11 @@ def restore_skill(source, target):
             dest = dst / saved.name
             if excluded_entry(dest):
                 continue
+            if is_link(dest):
+                unlink_link(dest)
             if saved.is_dir():
+                if dest.exists() and not dest.is_dir():
+                    dest.unlink()
                 dest.mkdir(exist_ok=True)
                 restore_dir(saved, dest)
             else:
@@ -82,9 +112,10 @@ def restore_skill(source, target):
 
 def restore_backup(backup, target):
     metadata = read_json(backup / 'metadata.json', {})
-    restore_skill(backup / 'skill', target)
+    recovery = backup.parents[2] / 'backups' / 'replaced-files'
+    restore_skill(backup / 'skill', target, recovery)
     for index, path in enumerate(metadata.get('copies', [])):
-        restore_skill(backup / 'copies' / str(index), Path(path))
+        restore_skill(backup / 'copies' / str(index), Path(path), recovery)
     for index, link in enumerate(metadata.get('links', [])):
         path = Path(link['path'])
         is_link = path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
@@ -93,8 +124,18 @@ def restore_backup(backup, target):
             quarantine = backup.parents[2] / 'backups' / 'replaced-links' / stamp
             quarantine.mkdir(parents=True)
             shutil.move(str(path), str(quarantine / str(index)))
-        if not path.exists() and not is_link:
+        if is_link and (not path.exists() or not same_real_path(path, link['target'])):
+            temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+            try:
+                create_discovery_link(temporary, Path(link['target']))
+                os.replace(temporary, path)
+            finally:
+                if os.path.lexists(temporary):
+                    unlink_link(temporary)
+        elif not path.exists() and not is_link:
             create_discovery_link(path, Path(link['target']))
+        if not path.exists() or not (path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)) or not same_real_path(path, link['target']):
+            raise ValueError('discovery link could not be restored')
 
 
 def divergent_copies(info, target):
@@ -120,6 +161,8 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
     manifest = read_json(manifest_path, {})
     deps = {dep['name']: dep for dep in manifest['dependencies']}
     root = state_dir / 'backups'
+    if name is None and timestamp is not None:
+        return 1, {'message': 'Invalid dependency or backup timestamp.', 'status': 'failed'}
     if name is None:
         backups = []
         for folder in sorted(root.iterdir()) if root.is_dir() else []:
@@ -130,7 +173,7 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
         return 1, {'message': 'Invalid dependency or backup timestamp.', 'status': 'failed'}
     folder = root / name
     candidates = sorted((p for p in folder.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z', p.name)), reverse=True) if folder.is_dir() else []
-    chosen = next((p for p in candidates if timestamp is None or p.name == timestamp), None)
+    chosen = next((p for p in candidates if (p / 'metadata.json').is_file() and (timestamp is None or p.name == timestamp)), None)
     if not chosen:
         return 1, {'message': 'Backup not found.', 'status': 'failed'}
     metadata = read_json(chosen / 'metadata.json', {})
@@ -171,31 +214,43 @@ def rollback_dependency(name=None, timestamp=None, dry_run=False, *, manifest_pa
             backup, stamp = backup_skill(state_dir, name, target, latest, current_lock.get(name, {}), all_copies=True)
         else:
             backup, stamp = None, datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        destinations = [target] + [Path(path) for path in copies] + [Path(link['path']) for link in links]
+        created = [path for path in destinations if not os.path.lexists(path)]
         try:
             restore_backup(chosen, target)
             if frontmatter(target, name, dep.get('aliases', [])):
                 raise ValueError('invalid restored skill')
+            state = read_json(state_dir / 'state.json', {})
+            record_baseline(state, name, content_hash(target))
+            state.pop('last_check', None)
+            write_state(state_dir, state)
+            lock_file = home / '.agents/.skill-lock.json'
+            lock_data = read_json(lock_file, {})
+            saved_entry = read_json(chosen / 'lock-entry.json', {})
+            if not (chosen / 'lock-entry.json').exists():
+                saved_entry = {key: metadata[key] for key in ('skillFolderHash', 'commit') if metadata.get(key) is not None}
+            if isinstance(saved_entry, dict) and saved_entry:
+                current_entry = lock_data.setdefault('skills', {}).setdefault(name, {})
+                for key, value in saved_entry.items():
+                    if '[REDACTED]' not in json.dumps(value):
+                        current_entry[key] = value
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
         except (OSError, ValueError):
-            if backup is not None:
-                restore_backup(backup, target)
+            try:
+                for path in reversed(created):
+                    if is_link(path):
+                        unlink_link(path)
+                    elif path.is_dir():
+                        shutil.rmtree(path)
+                    elif path.exists():
+                        path.unlink()
+                if backup is not None:
+                    restore_backup(backup, target)
+            except (OSError, ValueError):
+                return 1, {'message': 'Rollback and recovery failed.', 'status': 'failed'}
             append_log(state_dir, name, 'rollback_failed', stamp)
             return 1, {'message': 'Rollback failed; current version restored.', 'status': 'failed'}
-        state = read_json(state_dir / 'state.json', {})
-        record_baseline(state, name, content_hash(target))
-        state.pop('last_check', None)
-        write_state(state_dir, state)
-        lock_file = home / '.agents/.skill-lock.json'
-        lock_data = read_json(lock_file, {})
-        saved_entry = read_json(chosen / 'lock-entry.json', {})
-        if not (chosen / 'lock-entry.json').exists():
-            saved_entry = {key: metadata[key] for key in ('skillFolderHash', 'commit') if metadata.get(key) is not None}
-        if isinstance(saved_entry, dict) and saved_entry:
-            current_entry = lock_data.setdefault('skills', {}).setdefault(name, {})
-            for key, value in saved_entry.items():
-                if '[REDACTED]' not in json.dumps(value):
-                    current_entry[key] = value
-            lock_file.parent.mkdir(parents=True, exist_ok=True)
-            lock_file.write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
         append_log(state_dir, name, 'restored', stamp)
         return 0, {'message': 'Backup restored.', 'status': 'restored', 'name': name, 'timestamp': chosen.name, 'backup': str(backup)}
     finally:

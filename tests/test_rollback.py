@@ -2,6 +2,25 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_timestamp_without_dependency_is_rejected(self):
+        from rtb_ui.backup import rollback_dependency
+        code, result = rollback_dependency(timestamp='20260101T000000.000000Z')
+        self.assertEqual(code, 1)
+        self.assertEqual(result['status'], 'failed')
+
+    def test_latest_rollback_skips_incomplete_backup(self):
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            self.assertEqual(self.run_update()[0], 0)
+        folder = self.home / 'state/backups/design-review'
+        complete = next(folder.iterdir())
+        (folder / '99991231T235959.999999Z').mkdir()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(['rollback', '--json', 'design-review'])
+        self.assertEqual((code, err.getvalue()), (0, ''))
+        self.assertEqual(json.loads(out.getvalue())['timestamp'], complete.name)
+        self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
+
     def test_rollback_preserves_excluded_files(self):
         with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', side_effect=lambda command: 0), mock.patch.object(module.shutil, 'which', return_value=None):
             code, _ = self.run_update()

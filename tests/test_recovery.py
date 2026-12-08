@@ -2,6 +2,38 @@ from helpers import *
 
 
 class UpdateTests(UpdateFixture, unittest.TestCase):
+    def test_restore_preserves_excluded_symlink(self):
+        from rtb_ui.backup import restore_skill
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        link = self.skill / '.env'
+        try:
+            os.symlink(self.home / 'absent', link)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        original_target = os.readlink(link)
+        restore_skill(backup / 'skill', self.skill)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), original_target)
+
+    def test_failed_discovery_link_replacement_preserves_old_link(self):
+        from rtb_ui import backup as backup_module
+        link = self.home / '.claude/skills/design-review'
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(self.skill, link, target_is_directory=True)
+        except OSError:
+            self.skipTest('symlinks unavailable')
+        info = {'hash': module.content_hash(self.skill), 'locations': [{'path': str(link), 'resolved_path': str(self.skill)}]}
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, info, {})
+        link.unlink()
+        os.symlink(self.home / 'wrong', link, target_is_directory=True)
+        original_target = os.readlink(link)
+        with mock.patch.object(backup_module, 'create_discovery_link', side_effect=OSError('failure')):
+            with self.assertRaises(OSError):
+                backup_module.restore_backup(backup, self.skill)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), original_target)
+
     def test_manager_warnings_fail_closed_and_redact(self):
         lock = self.home / '.agents/.skill-lock.json'
         original = lock.read_bytes()
