@@ -511,6 +511,31 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((self.skill / 'SKILL.md').read_text(encoding='utf-8'), self.original)
             self.assertEqual(lock.read_bytes(), original_lock)
 
+    def test_all_query_credentials_redacted_in_state_backup_and_log(self):
+        url = 'https://github.com/o/r.git?' + '&'.join(f'{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'))
+        state = self.home / 'state/state.json'
+        data = json.loads(state.read_text(encoding='utf-8'))
+        data['fixture_url'] = url
+        data['fixture_urls'] = [f'https://github.com/o/r.git?{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password')]
+        state.write_text(json.dumps(data), encoding='utf-8')
+        lock = self.home / '.agents/.skill-lock.json'
+        data = json.loads(lock.read_text(encoding='utf-8'))
+        data['skills']['design-review'].update(sourceUrl=url, skillFolderHash=url, fixture_urls=[f'https://github.com/o/r.git?{key}=secret-{key}' for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password')])
+        lock.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(module, 'fetch_tree', return_value=self.tree), mock.patch.object(module, 'run_command', return_value=0), mock.patch.object(module.shutil, 'which', return_value=None):
+            code, result = self.run_update()
+        self.assertEqual(code, 0)
+        self.assertEqual(next(d['status'] for d in result['deps'] if d['name'] == 'design-review'), 'updated')
+        backup = next((self.home / 'state/backups/design-review').iterdir())
+        paths = [state, backup / 'metadata.json', backup / 'lock-entry.json', self.home / 'state/logs/maintenance.log']
+        for path in paths:
+            text = path.read_text(encoding='utf-8')
+            for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'):
+                self.assertNotIn(f'secret-{key}', text, str(path))
+        for path in paths[:3]:
+            for key in ('auth', 'token', 'access_token', 'key', 'sig', 'password'):
+                self.assertIn(f'{key}=[REDACTED]', path.read_text(encoding='utf-8'))
+
     def test_backup_redacts_url_query_credentials(self):
         lock = self.home / '.agents/.skill-lock.json'
         data = json.loads(lock.read_text(encoding='utf-8'))
@@ -997,6 +1022,27 @@ class MissingInstallTests(unittest.TestCase):
                 self.assertFalse(copy.exists())
                 self.assertEqual(lock.read_bytes(), before)
                 self.assertTrue(any((self.home / 'state/backups/rejected-installs').rglob('SKILL.md')))
+
+    def test_quarantine_redacts_all_query_credentials(self):
+        lock = self.home / '.agents/.skill-lock.json'
+        lock.unlink()
+        keys = ('auth', 'token', 'access_token', 'key', 'sig', 'password')
+        url = 'https://github.com/o/r.git?' + '&'.join(f'{key}=secret-{key}' for key in keys)
+        def runner(command):
+            lock.write_text(json.dumps({'skills': {'visualization': {'sourceUrl': url, 'urls': [f'https://github.com/o/r.git?{key}=secret-{key}' for key in keys]}}}), encoding='utf-8')
+            return 1
+        with mock.patch.object(module, 'run_command', side_effect=runner):
+            code, result = self.execute_update()
+        self.assertEqual(code, 1)
+        self.assertEqual(next(d['status'] for d in result['deps'] if d['name'] == 'visualization'), 'failed')
+        path = next((self.home / 'state/backups/rejected-installs').rglob('lock-entry.json'))
+        text = path.read_text(encoding='utf-8')
+        for key in keys:
+            self.assertNotIn(f'secret-{key}', text)
+        self.assertIn('[REDACTED]', text)
+        log = (self.home / 'state/logs/maintenance.log').read_text(encoding='utf-8')
+        for key in keys:
+            self.assertNotIn(f'secret-{key}', log)
 
     def test_rejected_new_manager_lock_does_not_store_credentials(self):
         lock = self.home / '.agents/.skill-lock.json'
