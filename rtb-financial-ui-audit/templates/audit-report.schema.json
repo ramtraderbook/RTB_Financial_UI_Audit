@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Financial UI audit report",
+  "description": "No invented scores or evidence; P0 blocks approval regardless of score. Exclude sensitive data from reports, captures and logs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "metadata",
+    "dependencies",
+    "coverage",
+    "scorecard",
+    "findings",
+    "limitations"
+  ],
+  "properties": {
+    "metadata": {
+      "type": "object",
+      "required": [
+        "project",
+        "date",
+        "mode",
+        "scope"
+      ],
+      "properties": {
+        "project": {
+          "type": "string",
+          "minLength": 1
+        },
+        "date": {
+          "type": "string",
+          "format": "date"
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "source",
+          "used_for"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "used_for": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "evaluated",
+        "planned_applicable",
+        "percentage",
+        "not_evaluated"
+      ],
+      "properties": {
+        "evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planned_applicable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "percentage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "not_evaluated": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "State denominator and exclusions; do not claim comprehensive approval when essential checks are missing."
+    },
+    "scorecard": {
+      "type": "object",
+      "required": [
+        "profile",
+        "categories"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "category",
+              "weight",
+              "score",
+              "evidence",
+              "evaluated"
+            ],
+            "properties": {
+              "category": {
+                "type": "string",
+                "minLength": 1
+              },
+              "weight": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "score": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "evaluated": {
+                "type": "boolean"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "evaluated": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "evaluated"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "score": {
+                      "type": "null"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "evaluated": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "evaluated"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "score": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
+                    "evidence": {
+                      "minItems": 1
+                    }
+                  }
+                }
+              }
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "Weights sum to 100; use the same rubric before and after, and do not invent scores."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "project",
+          "module",
+          "screen",
+          "component",
+          "category",
+          "description",
+          "visual_evidence",
+          "technical_evidence",
+          "file_line",
+          "root_cause",
+          "recommended_fix",
+          "expected_impact",
+          "effort",
+          "risk",
+          "detecting_tool",
+          "acceptance_test",
+          "status",
+          "confidence",
+          "severity",
+          "classification"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "project": {
+            "type": "string",
+            "minLength": 1
+          },
+          "module": {
+            "type": "string",
+            "minLength": 1
+          },
+          "screen": {
+            "type": "string",
+            "minLength": 1
+          },
+          "component": {
+            "type": "string",
+            "minLength": 1
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "visual_evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "technical_evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "file_line": {
+            "type": "string",
+            "minLength": 1
+          },
+          "root_cause": {
+            "type": "string",
+            "minLength": 1
+          },
+          "recommended_fix": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_impact": {
+            "type": "string",
+            "minLength": 1
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1
+          },
+          "risk": {
+            "type": "string",
+            "minLength": 1
+          },
+          "detecting_tool": {
+            "type": "string",
+            "minLength": 1
+          },
+          "acceptance_test": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "minLength": 1
+          },
+          "confidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ],
+            "description": "P0 critical data integrity, essential functionality, security or materially incorrect financial representation; P1 major usability, visualization or accessibility; P2 moderate design or visual inconsistency; P3 minor aesthetic detail."
+          },
+          "classification": {
+            "enum": [
+              "verified",
+              "hypothesis",
+              "subjective"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}
