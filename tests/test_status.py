@@ -277,6 +277,20 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(next(t for t in data['tools'] if t['name'] == name)['status'], 'not found in project')
         self.assertEqual(set(repo.iterdir()), {repo / '.git', frontend})
 
+    def test_fake_home_disables_cli_probes_for_status_and_doctor(self):
+        self.env.pop('RTB_UI_AUDIT_NO_PROBES', None)
+        for command in ('status', 'doctor'):
+            result = self.run_cli(command, '--dry-run')
+            self.assertEqual(result.returncode, 1 if command == 'doctor' else 0)
+            self.assertEqual(result.stderr, '')
+            data = json.loads(result.stdout)
+            self.assertTrue(data['probes_disabled'])
+            for tool in data['tools']:
+                if 'agents' in tool:
+                    self.assertEqual(tool['agents']['codex'], 'unknown (probes disabled)')
+                    self.assertEqual(tool['agents']['claude-code'], 'unknown (probes disabled)')
+            self.assertEqual(list(self.home.iterdir()), [])
+
     def test_mcp_keys_only_and_disabled_probes(self):
         p = self.home / '.pi/agent/mcp.json'
         p.parent.mkdir(parents=True)
@@ -286,7 +300,7 @@ class StatusTests(unittest.TestCase):
         self.assertNotIn('NEVER_PRINT', result.stdout)
         tool = next(t for t in json.loads(result.stdout)['tools'] if t['name'] == 'chrome-devtools-mcp')
         self.assertEqual(tool['agents']['pi'], 'configured')
-        self.assertEqual(tool['agents']['codex'], 'unknown')
+        self.assertEqual(tool['agents']['codex'], 'unknown (probes disabled)')
 
 if __name__ == '__main__':
     unittest.main()

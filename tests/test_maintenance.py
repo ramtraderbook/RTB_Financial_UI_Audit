@@ -111,6 +111,34 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), '')
         return code, json.loads(out.getvalue())
 
+    def test_old_lock_with_live_owner_cannot_be_reclaimed(self):
+        state = self.home / 'state'
+        lock = module.maintenance_lock(state)
+        self.assertIsNotNone(lock)
+        age = time.time() - 7300
+        os.utime(lock, (age, age))
+        self.assertIsNone(module.maintenance_lock(state))
+        self.assertEqual(json.loads(lock.read_text(encoding='utf-8'))['pid'], os.getpid())
+
+    def test_backup_excludes_credentials_and_symlinks(self):
+        (self.skill / '.env').write_text('fixture', encoding='utf-8')
+        (self.skill / 'auth.json').write_text('fixture', encoding='utf-8')
+        (self.skill / '.git').mkdir()
+        (self.skill / '.git/config').write_text('fixture', encoding='utf-8')
+        nested = self.skill / 'nested'
+        nested.mkdir()
+        (nested / 'cert.pem').write_text('fixture', encoding='utf-8')
+        link = self.skill / 'link'
+        try:
+            link.symlink_to(self.skill / 'SKILL.md')
+        except OSError:
+            link = None
+        backup, _ = module.backup_skill(self.home / 'state', 'design-review', self.skill, {'hash': module.content_hash(self.skill)}, {})
+        self.assertTrue((backup / 'skill/SKILL.md').is_file())
+        for name in ('.env', 'auth.json', '.git', 'nested/cert.pem', 'link'):
+            self.assertFalse((backup / 'skill' / name).exists())
+        self.assertEqual(module.content_hash(self.skill), module.content_hash(backup / 'skill'))
+
     def test_update_success_backup_baseline_refresh_and_idempotence(self):
         calls = []
         def runner(command):
@@ -196,11 +224,11 @@ class UpdateTests(unittest.TestCase):
     def test_stale_reclamation_guard_is_self_healing(self):
         lock = self.home / 'state/lock'
         guard = self.home / 'state/lock.reclaim'
-        lock.write_text('{}', encoding='utf-8')
+        lock.write_text(json.dumps({'pid': 99999999}), encoding='utf-8')
         guard.write_text('{}', encoding='utf-8')
         os.utime(lock, (time.time() - 7300, time.time() - 7300))
         os.utime(guard, (time.time() - 7300, time.time() - 7300))
-        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command'):
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command'), mock.patch.object(module, 'process_alive', return_value=False):
             code, _ = self.run_update()
         self.assertEqual(code, 0)
         self.assertFalse(guard.exists())
@@ -209,9 +237,9 @@ class UpdateTests(unittest.TestCase):
     def test_stale_lock_is_reclaimed(self):
         import time
         lock = self.home / 'state/lock'
-        lock.write_text('{}', encoding='utf-8')
+        lock.write_text(json.dumps({'pid': 99999999}), encoding='utf-8')
         os.utime(lock, (time.time() - 7300, time.time() - 7300))
-        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command', create=True) as runner:
+        with mock.patch.object(module, 'fetch_tree', side_effect=OSError('offline')), mock.patch.object(module, 'run_command', create=True) as runner, mock.patch.object(module, 'process_alive', return_value=False):
             code, _ = self.run_update()
             self.assertEqual(code, 0)
             self.assertFalse(lock.exists())
@@ -351,6 +379,23 @@ class UpdateTests(unittest.TestCase):
             code, _ = self.run_update()
             self.assertEqual(code, 3)
             runner.assert_not_called()
+
+
+class LaunchTests(unittest.TestCase):
+    def test_run_command_resolves_executable(self):
+        with mock.patch.object(module.shutil, 'which', return_value='resolved-tool') as which, mock.patch.object(module.subprocess, 'run') as run:
+            run.return_value.returncode = 7
+            self.assertEqual(module.run_command(['tool', 'arg']), 7)
+        which.assert_called_once_with('tool')
+        self.assertEqual(run.call_args.args[0], ['resolved-tool', 'arg'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows batch launch')
+    def test_run_command_finds_cmd_only_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'rtb-fake-launch.cmd'
+            script.write_text('@echo off\r\nexit /b 17\r\n', encoding='utf-8')
+            with mock.patch.dict(os.environ, {'PATH': tmp}):
+                self.assertEqual(module.run_command(['rtb-fake-launch']), 17)
 
 
 class WrapperTests(unittest.TestCase):

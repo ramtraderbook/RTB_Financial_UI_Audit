@@ -43,17 +43,21 @@ def read_lock(home):
     return read_json(home / '.agents' / '.skill-lock.json', {}).get('skills', {})
 
 
+def excluded_entry(path):
+    name = path.name.lower()
+    return (path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path)
+            or name == '.git' or name == 'auth.json' or name == '.env'
+            or name.startswith('.env.') or name.endswith(('.pem', '.key', '.p12', '.pfx')))
+
+
 def content_hash(path):
     """Hash framed paths and bytes; exclude .git, credential-like files and symlinked files."""
     digest = hashlib.sha256()
     for root, dirs, files in os.walk(path, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != '.git')
+        dirs[:] = sorted(d for d in dirs if not excluded_entry(Path(root) / d))
         for name in sorted(files):
-            lower = name.lower()
-            if lower == 'auth.json' or lower == '.env' or lower.startswith('.env.') or lower.endswith(('.pem', '.key', '.p12', '.pfx')):
-                continue
             file = Path(root) / name
-            if file.is_symlink():
+            if excluded_entry(file):
                 continue
             rel = file.relative_to(path).as_posix().encode('utf-8')
             data = file.read_bytes()
@@ -175,8 +179,10 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
 
 
 def probe_mcp(cli, name, disabled=False, runner=subprocess.run):
+    if disabled or 'RTB_UI_AUDIT_USER_HOME' in os.environ:
+        return 'unknown (probes disabled)'
     executable = shutil.which(cli)
-    if disabled or not executable:
+    if not executable:
         return 'unknown'
     try:
         result = runner([executable, 'mcp', 'get', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
@@ -261,7 +267,7 @@ def collect(dry_run=False, project=None, no_probes=False):
     if changed and not dry_run:
         write_state(state_dir, state)
     self_dep = manifest['self']
-    disabled = no_probes or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
+    disabled = no_probes or 'RTB_UI_AUDIT_USER_HOME' in os.environ or os.environ.get('RTB_UI_AUDIT_NO_PROBES') == '1'
     project_root, package_paths = project_inventory(project)
     return {'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'deps': deps,
             'project_root': str(project_root) if project_root else None,
@@ -295,7 +301,7 @@ def diagnostics(data):
         if 'agents' in tool and tool['name'] != 'playwright':
             for agent, status in tool['agents'].items():
                 fallback = next((t for t in data['tools'] if t['name'] == 'playwright'), {}).get('agents', {}).get(agent) == 'configured' or any(t['name'] == '@playwright/test' and t.get('status', '').startswith('configured (') for t in data['tools'])
-                if status != 'configured' and not fallback and not (status == 'unknown' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
+                if status != 'configured' and not fallback and not (status == 'unknown (probes disabled)' and data['probes_disabled'] and agent in ('codex', 'claude-code')):
                     result.append(f"{tool['name']}: {agent} MCP {status}; verify configuration")
     for name, available in data['runtime'].items():
         if not available:
@@ -397,7 +403,38 @@ def check_updates(dry_run=False, offline=False, max_age=None):
 
 def run_command(command):
     """Injectable CLI runner; never print captured CLI output or environment."""
-    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+    executable = shutil.which(command[0])
+    if not executable:
+        raise FileNotFoundError(command[0])
+    return subprocess.run([executable, *command[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+
+
+def process_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87
+        try:
+            code = wintypes.DWORD()
+            return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
 
 
 def maintenance_lock(state_dir):
@@ -439,6 +476,9 @@ def maintenance_lock(state_dir):
             try:
                 if datetime.datetime.now().timestamp() - path.stat().st_mtime <= 7200:
                     return None
+                owner = read_json(path, {})
+                if not isinstance(owner, dict) or process_alive(owner.get('pid')):
+                    return None
                 path.unlink()
             except FileNotFoundError:
                 pass
@@ -459,7 +499,7 @@ def backup_skill(state_dir, name, target, info, lock_entry):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     backup = state_dir / 'backups' / name / stamp
     backup.mkdir(parents=True)
-    shutil.copytree(target, backup / 'skill', symlinks=True)
+    shutil.copytree(target, backup / 'skill', ignore=lambda root, names: [name for name in names if excluded_entry(Path(root) / name)])
     metadata = {'name': name, 'resolved_path': str(target), 'hash': info['hash'], 'skillFolderHash': lock_entry.get('skillFolderHash'), 'timestamp': stamp}
     (backup / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     return backup, stamp
@@ -928,7 +968,7 @@ def main(argv=None):
         return code
     if args.command not in ('status', 'doctor'):
         print('not implemented yet'); return 2
-    data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False))
+    data = collect(getattr(args, 'dry_run', False), getattr(args, 'project', None), getattr(args, 'no_probes', False) or getattr(args, 'offline', False))
     if args.command == 'doctor':
         data['diagnostics'] = diagnostics(data)
         data['warnings'] = fallback_warnings(data)
