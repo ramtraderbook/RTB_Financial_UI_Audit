@@ -264,7 +264,7 @@ def update_dependencies(dry_run=False, offline=False, max_age=None, *, api):
                 item.update(status='updated', backup=str(backup))
                 updated = True
             api['append_log'](state_dir, name, item['status'], stamp)
-        message = 'Update completed.'
+        message = 'Dry run: no changes made.' if dry_run else 'Update completed.'
         if checked['offline']:
             message += ' Offline: upstream updates could not be fully checked; unknown updates were skipped.'
         refresh = 'not needed'

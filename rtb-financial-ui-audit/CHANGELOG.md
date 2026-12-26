@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Report `Dry run: no changes made.` for `update --dry-run` instead of claiming the update completed.
 - Treat package-managed dependency upgrades as package updates instead of local modifications: baselines record the resolved path they were taken from, and a moved package version re-baselines with an informational note.
 
 ### Changed
