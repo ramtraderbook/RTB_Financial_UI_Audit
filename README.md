@@ -7,7 +7,7 @@ A portable orchestrator for evidence-based financial UI audits across Codex, Cla
 Clone this repository, then from its root install the skill and check its configuration:
 
 ```bash
-git clone <repository-url> RTB_Financial_UI_Audit
+git clone https://github.com/ramtraderbook/RTB_Financial_UI_Audit.git
 cd RTB_Financial_UI_Audit
 python rtb-financial-ui-audit/scripts/rtb_ui_update.py install
 rtb-ui-update doctor
@@ -31,3 +31,7 @@ From the repository root, inspect the maintenance CLI and run tests:
 python rtb-financial-ui-audit/scripts/rtb_ui_update.py --help
 python -m unittest discover -s tests -v
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
