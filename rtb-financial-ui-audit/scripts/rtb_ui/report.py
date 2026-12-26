@@ -20,8 +20,9 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
     state_path = state_dir / 'state.json'
     state = read_json(state_path, {})
     baselines = state.setdefault('baselines', {})
+    baseline_paths = state.setdefault('baseline_paths', {})
     lock = read_lock(home)
-    deps = [resolve_dependency(dep, manifest, home, lock, baselines) for dep in manifest['dependencies']]
+    deps = [resolve_dependency(dep, manifest, home, lock, baselines, baseline_paths) for dep in manifest['dependencies']]
     changed = False
     inventory_issues = []
     _, issue = pending_shim(home)
@@ -31,6 +32,14 @@ def collect(dry_run=False, project=None, no_probes=False, manifest_path=MANIFEST
         if dep['hash'] and dep['name'] not in baselines:
             baselines[dep['name']] = dep['hash']; changed = True
     if not dry_run:
+        for dep in deps:
+            name, digest = dep['name'], dep['hash']
+            if not digest or not dep['resolved_path']:
+                continue
+            if dep.get('rebaseline') and baselines.get(name) != digest:
+                baselines[name] = digest; changed = True
+            if dep.get('rebaseline') or name not in baseline_paths:
+                baseline_paths[name] = dep['resolved_path']; changed = True
         tracked = state.setdefault('tracked_baselines', {})
         for dep in deps:
             name, digest = dep['name'], dep['hash']
@@ -118,6 +127,9 @@ def render_report(data, command, json_output=False):
             count = sum(copy['identical'] for copy in dep['agent_copies'])
             copies = f" ({count} identical agent {'copy' if count == 1 else 'copies'})" if count else ''
             safe_print(f"{dep['name']:<28} {dep['status']:<18} {dep['resolved_path'] or '-'}{copies}")
+        for dep in data['deps']:
+            for note in dep.get('notes', []):
+                safe_print(f" note: {dep['name']}: {note}")
         for tool in data['tools']:
             availability = tool.get('status') or ', '.join(f'{agent}={status}' for agent, status in tool['agents'].items())
             safe_print(f"{tool['name']:<28} {availability}")

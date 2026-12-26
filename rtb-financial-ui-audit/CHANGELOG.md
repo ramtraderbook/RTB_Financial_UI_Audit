@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Treat package-managed dependency upgrades as package updates instead of local modifications: baselines record the resolved path they were taken from, and a moved package version re-baselines with an informational note.
+
 ### Changed
 
 - Require explicit audit coverage and provisional scores when required checks are incomplete.

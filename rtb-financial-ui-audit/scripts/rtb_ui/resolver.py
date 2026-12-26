@@ -76,7 +76,16 @@ def agent_visibility(name, aliases, manifest, home):
     return result
 
 
-def resolve_dependency(dep, manifest, home, lock, baselines):
+def package_version_dir(path):
+    """Return the package version directory name for a node_modules location."""
+    parts = Path(path).parts
+    for index, part in enumerate(parts):
+        if part == 'node_modules' and index >= 2:
+            return parts[index - 2]
+    return str(path)
+
+
+def resolve_dependency(dep, manifest, home, lock, baselines, baseline_paths=None):
     name = dep['name']; aliases = dep.get('aliases', [])
     paths = []
     for template in manifest['candidate_locations'] + dep.get('candidate_locations', []):
@@ -116,6 +125,21 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
     selected = locations[0] if locations else None
     digest = selected['hash'] if selected else None
     modified = bool(digest and name in baselines and baselines[name] != digest)
+    notes = []
+    rebaseline = False
+    resolved_path = selected['resolved_path'] if selected else None
+    package_name = dep.get('package')
+    if digest and package_name and name not in lock and name in baselines:
+        baseline_path = (baseline_paths or {}).get(name)
+        if baseline_path is None:
+            # Legacy state: the path the hash came from is unknown, so re-baseline instead of guessing.
+            modified = False; rebaseline = True
+            if baselines[name] != digest:
+                notes.append(f'baseline path not recorded; re-baselined from package {package_name} ({package_version_dir(resolved_path)})')
+        elif baseline_path != resolved_path:
+            # A package upgrade moves the resolved path to a new package version directory.
+            modified = False; rebaseline = True
+            notes.append(f'updated by package {package_name} ({package_version_dir(resolved_path)})')
     if modified:
         issues.append('locally_modified')
     entry = lock.get(name, {})
@@ -134,6 +158,7 @@ def resolve_dependency(dep, manifest, home, lock, baselines):
               'installedAt': entry.get('installedAt'), 'updatedAt': entry.get('updatedAt'),
               'hash': digest, 'hash_scope': 'Excludes .git, credential-like files and symlinked files',
               'locally_modified': modified, 'locations': locations,
+              'notes': notes, 'rebaseline': rebaseline,
               'agents': agent_visibility(name, aliases, manifest, home), 'issues': issues}
     result['agent_copies'] = [
         {'path': loc['path'], 'agent': agent, 'identical': bool(digest and loc['hash'] == digest)}
